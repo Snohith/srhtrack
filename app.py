@@ -56,7 +56,7 @@ except Exception:
     _source_count = 268
 _player_count = len({p["name"] for data in PLAYERS_BY_TEAM.values() for p in data["players"]})
 st.set_page_config(
-    page_title="Sunrisers News Hub — all our teams in one place",
+    page_title="SRHXtra — Sunrisers news, fixtures and squads",
     page_icon="🧡",
     layout="wide",
     initial_sidebar_state="auto"
@@ -308,8 +308,6 @@ tab_news, tab_schedule, tab_squads = st.tabs([
     f"Squads ({_player_count})",
 ])
 with tab_news:
-    st.html("<h2 class='sr-only'>Latest stories</h2>")
-    st.html("<p class='srh-section-sub'>The latest news about our players, newest first.</p>")
     search_query = st.text_input(
         "Search stories",
         placeholder="Player, team or keyword",
@@ -356,7 +354,6 @@ with tab_news:
                 )
             )
 with tab_schedule:
-    st.html("<h2 class='sr-only'>Matches</h2>")
     base_schedule = [s for s in matchday_fixtures if _fixture_live_status(s) in ["LIVE", "UPCOMING"]]
     live_now = sum(1 for s in base_schedule if _fixture_live_status(s) == "LIVE")
     next_match_date = base_schedule[0]["date_str"] if base_schedule else "N/A"
@@ -427,7 +424,6 @@ with tab_schedule:
             )
         )
 with tab_squads:
-    st.html("<h2 class='sr-only'>Squads</h2>")
     st.html("<p class='srh-section-sub'>Players and coaches from all four Sunrisers teams, with their home countries.</p>")
 
     col_sq_f, col_sq_role, col_sq_search = st.columns([1.5, 1.2, 2])
