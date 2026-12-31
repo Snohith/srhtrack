@@ -21,7 +21,7 @@ Live: [https://srhtrack.streamlit.app/](https://srhtrack.streamlit.app/)
 1. **Check** — `try_to_download_one_website()` visits each website in `NEWS_WEBSITES` (waits a few seconds, tries twice). Stories older than 24 hours are recycled right away.
 2. **Keep only ours** — `find_our_players_in_story()` keeps stories that mention one of our players (full name like "Abhishek Sharma", or a nickname like "Klaasen") or one of our 4 team names. American sports with similar words are ignored.
 3. **Save** — `save_story()` files the story in our little database. The same story can be filed once *per player it mentions* (so one story about two players shows under both), but never twice for the same player. Stories older than 24 hours are tidied away when the app starts.
-4. **Draft** — each fresh story is queued once. Gemini reads the linked article, picks the strongest Sunrisers angle and writes a text-only X post draft for review in the Drafts tab. Nothing is posted to X.
+4. **Draft** — each fresh story is queued once. Gemini reads the linked article, picks the strongest Sunrisers angle and writes a text-only X post draft in City Xtra's house style for review in the Drafts tab. Nothing is posted automatically.
 5. **Show** — `app.py` shows 4 friendly tabs: latest news, AI drafts, upcoming matches, and our squads. We check the news every 15 minutes; the page refreshes every 5 minutes.
 
 ---
@@ -31,7 +31,7 @@ Live: [https://srhtrack.streamlit.app/](https://srhtrack.streamlit.app/)
 | Area | What you get |
 |------|----------|
 | Latest news | Big top story + story cards + 10-item timeline, newest first; tap to read the full story |
-| AI X drafts | One text-only X post draft per fresh story, written by Gemini after reading the linked article; review, copy and mark posted or discard in the Drafts tab (nothing posts automatically) |
+| AI X drafts | One text-only X post draft per fresh story, written by Gemini in City Xtra house style after reading the linked article; review, open on X with the draft prefilled, and mark posted or discard in the Drafts tab (nothing posts automatically) |
 | Search | Search across headlines, summaries and player names (`search_stories`) |
 | Team filter | Sidebar filter for all 4 teams; filters news and matches |
 | Upcoming matches | Live match finder (`news_collectors/find_matches.py`): today → next 4 days, playing squads checked against our player list, live matches first (`our_teams/upcoming_matches.py` is the offline backup list) |
@@ -145,11 +145,11 @@ The bot can only message you **after you tap START on it once** (Telegram rule �
 
 ### AI X drafts (review only)
 
-Every fresh story is queued once by its normalized headline, even when it mentions several players. On the next news cycle `ai_writer/draft_pipeline.py` reads the linked article (public pages only; paywalls or blocked pages fall back to the RSS title and summary), asks Gemini for the strongest Sunrisers angle in SRHXtra's voice using City Xtra's structure and pacing, checks the result (evidence must be verbatim from the source, max 280 characters, 0–2 hashtags and emoji, no links/markdown/article-card CTAs, no Manchester City/football terms, verified handles only), and stores a text-only draft. Nothing is posted to X and no X credentials are used.
+Every fresh story is queued once by its normalized headline, even when it mentions several players. On the next news cycle `ai_writer/draft_pipeline.py` reads the linked article (public pages only; paywalls or blocked pages fall back to the RSS title and summary), asks Gemini for the strongest Sunrisers angle in City Xtra's house style (label-led opening, inline team hashtag, `[via @handle]` as the final paragraph, neutral news tone, sparse terminal emoji) with Sunrisers facts and SRHXtra identity, checks the result (evidence must be verbatim from the source, max 280 characters, 0–2 hashtags and emoji, no trailing hashtag stacks, no links/markdown/article-card CTAs, no Manchester City/football terms, verified handles only), and stores a text-only draft. Nothing is posted to X and no X credentials are used.
 
 1. Get a Google Gemini API key from <https://aistudio.google.com/apikey> and add it as `GEMINI_API_KEY` in `.env` (on Streamlit Community Cloud put it in **Settings → Secrets**).
 2. Restart the app or worker. New stories queue automatically; up to `AI_MAX_DRAFTS_PER_CYCLE` are drafted per 15-minute cycle, and failed calls are tried up to 3 times with a cooldown.
-3. Open the **Drafts** tab to copy the text and mark it posted manually or discard it. Skipped (`no_relevant_angle`), rejected and failed drafts keep their reason visible.
+3. Open the **Drafts** tab. **Open on X** loads the draft into X's composer in a new tab (nothing posts until you press Post on X); copy it or mark it posted manually or discard it. Skipped (`no_relevant_angle`), rejected and failed drafts keep their reason visible.
 
 ### Command bot (`/matches` live fixtures + `/refresh` on demand)
 

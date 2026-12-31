@@ -44,6 +44,7 @@ from our_teams.website_look import (
 from news_collectors.find_matches import (
     find_our_upcoming_matches, forget_saved_matches, WHERE_TO_FIND_MATCHES_ONLINE,
 )
+from ai_writer.draft_style import build_x_intent_url
 try:
     from news_collectors.collect_news import collect_fresh_stories, NEWS_WEBSITES as NEWS_WEBSITES
     from regular_checks.check_news import run_news_cycle
@@ -365,7 +366,8 @@ with tab_news:
 with tab_drafts:
     st.html(
         "<p class='srh-section-sub'>AI-written X drafts, one per fresh story. "
-        "Text only — review, copy and post manually. Nothing is sent to X from here.</p>"
+        "Text only — “Open on X” opens X with the draft prefilled; review and press Post yourself. "
+        "Nothing posts automatically and no X API is used.</p>"
     )
     try:
         from ai_writer.gemini_writer import what_are_our_ai_draft_settings
@@ -439,13 +441,29 @@ with tab_drafts:
             if row.get("extraction_note"):
                 st.caption(f"Reading note: {row['extraction_note']}")
             if row_status == "draft":
-                _draft_col_post, _draft_col_discard, _ = st.columns([1, 1, 3])
+                _draft_col_x, _draft_col_post, _draft_col_discard, _ = st.columns([1.2, 1.4, 1, 2.4])
+                with _draft_col_x:
+                    st.link_button(
+                        "Open on X",
+                        build_x_intent_url(row["draft_text"]),
+                        icon=":material/open_in_new:",
+                        use_container_width=True,
+                        help="Opens X with this draft prefilled. Nothing posts until you press Post on X.",
+                    )
                 with _draft_col_post:
-                    if st.button("Mark posted (manual)", key=f"draft_posted_{row['id']}"):
+                    if st.button(
+                        "Mark posted (manual)",
+                        key=f"draft_posted_{row['id']}",
+                        use_container_width=True,
+                    ):
                         update_post_draft_status(row["id"], "posted")
                         st.rerun()
                 with _draft_col_discard:
-                    if st.button("Discard", key=f"draft_discard_{row['id']}"):
+                    if st.button(
+                        "Discard",
+                        key=f"draft_discard_{row['id']}",
+                        use_container_width=True,
+                    ):
                         update_post_draft_status(row["id"], "discarded")
                         st.rerun()
             elif row_status in ("posted", "discarded"):

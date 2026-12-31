@@ -9,6 +9,7 @@ import base64
 import copy
 import ipaddress
 import json
+import urllib.parse
 
 import pytest
 
@@ -53,8 +54,8 @@ ARTICLE = {
 }
 
 VALID_DRAFT = (
-    "OFFICIAL: Sunrisers Hyderabad have confirmed the signing of Harry Brook "
-    "on a two-year deal. [via @ESPNcricinfo] 🧡 #SRH #IPL"
+    "OFFICIAL: #SRH have confirmed the signing of Harry Brook on a two-year deal. 🧡\n\n"
+    "[via @ESPNcricinfo]"
 )
 VALID_RESULT = {
     "has_relevant_angle": True,
@@ -260,6 +261,18 @@ def test_system_instruction_has_trust_boundary_and_roster():
     assert "Sunrisers Hyderabad" in prompt
     assert "Sunrisers Eastern Cape" in prompt
     assert "#ManCity" in prompt  # explicitly forbidden list
+    assert "CITY XTRA HOUSE STYLE" in prompt
+    assert "[via @handle]" in prompt
+    assert "Never stack hashtags at the end" in prompt
+    assert "fan voice" in prompt.lower()
+
+
+def test_x_intent_url_opens_x_composer_with_encoded_draft():
+    url = ds.build_x_intent_url(VALID_DRAFT)
+    assert url.startswith("https://x.com/intent/post?text=")
+    encoded = url.split("text=", 1)[1]
+    assert " " not in encoded and "#" not in encoded and "\n" not in encoded
+    assert urllib.parse.unquote(encoded) == VALID_DRAFT
 
 
 def test_story_prompt_neutralises_injected_untrusted_markers():
@@ -310,10 +323,15 @@ def test_clean_and_validate_no_angle_skip_clears_draft():
 
 
 def test_clean_draft_text_normalises_label_and_source_tag():
-    messy = "  breaking :   Sunrisers Hyderabad sign Harry Brook. [ via   @ESPNcricinfo ]  #SRH  "
+    messy = "  breaking :   #SRH sign Harry Brook. ( via   @ESPNcricinfo )  "
     assert ds.clean_draft_text(messy) == (
-        "BREAKING: Sunrisers Hyderabad sign Harry Brook. [via @ESPNcricinfo] #SRH"
+        "BREAKING: #SRH sign Harry Brook.\n\n[via @ESPNcricinfo]"
     )
+
+
+def test_clean_draft_text_keeps_existing_final_source_paragraph_stable():
+    draft = "OFFICIAL: #SRH have confirmed the signing of Harry Brook.\n\n[via @ESPNcricinfo]"
+    assert ds.clean_draft_text(draft) == draft
 
 
 @pytest.mark.parametrize(
@@ -326,7 +344,12 @@ def test_clean_draft_text_normalises_label_and_source_tag():
             ),
             "markdown",
         ),
-        (lambda r: r.update(draft_text=VALID_DRAFT + " #SA20"), "hashtags"),
+        (
+            lambda r: r.update(
+                draft_text=VALID_DRAFT.replace("deal. 🧡", "deal. 🧡 #SA20 #IPL")
+            ),
+            "hashtags",
+        ),
         (lambda r: r.update(draft_text=VALID_DRAFT + " 🔥✅"), "emoji"),
         (lambda r: r.update(draft_text="🧡 " + VALID_DRAFT), "start with an emoji"),
         (lambda r: r.update(draft_text=VALID_DRAFT + " #ManCity"), "banned non-srh term"),
@@ -357,6 +380,59 @@ def test_clean_draft_text_normalises_label_and_source_tag():
     ],
 )
 def test_validation_rules_reject_bad_drafts(mutate, expected):
+    raw = copy.deepcopy(VALID_RESULT)
+    mutate(raw)
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, ARTICLE)
+    assert errors, f"expected an error containing {expected!r}"
+    assert any(expected in e.lower() for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "mutate, expected",
+    [
+        (
+            lambda r: r.update(
+                draft_text=VALID_DRAFT.replace("[via @ESPNcricinfo]", "via @ESPNcricinfo")
+            ),
+            "bracket format",
+        ),
+        (
+            lambda r: r.update(draft_text=VALID_DRAFT + " #SA20"),
+            "final paragraph",
+        ),
+        (
+            lambda r: r.update(
+                draft_text=(
+                    "OFFICIAL: Sunrisers Hyderabad have confirmed the signing of "
+                    "Harry Brook on a two-year deal. #SRH #IPL"
+                )
+            ),
+            "stack hashtags at the end",
+        ),
+        (
+            lambda r: r.update(
+                draft_text=VALID_DRAFT.replace(
+                    "OFFICIAL: ", "OFFICIAL: We are delighted that "
+                )
+            ),
+            "fan voice",
+        ),
+        (
+            lambda r: r.update(
+                angle_type="quote",
+                draft_text="Harry Brook has confirmed the move.\n\n[via @ESPNcricinfo]",
+            ),
+            "quoted passage",
+        ),
+        (
+            lambda r: r.update(
+                draft_text=VALID_DRAFT.replace("\n\n[via @ESPNcricinfo]", "")
+            ),
+            "not cited in draft_text",
+        ),
+    ],
+)
+def test_validation_rejects_non_city_xtra_format(mutate, expected):
     raw = copy.deepcopy(VALID_RESULT)
     mutate(raw)
     _, errors, _ = ds.clean_and_validate_generation(raw, STORY, ARTICLE)

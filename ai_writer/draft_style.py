@@ -1,23 +1,25 @@
 """SRHXtra X-post style rules, prompt text and deterministic validation.
 
-Structure and pacing follow @City_Xtra (label-led, fact-first, concise source
-tags, 0-2 hashtags, 0-2 emoji normally at the end) while the vocabulary,
-house colour and coverage identity belong to @SRH_Xtra.
+Drafts follow @City_Xtra's house style (label-led, fact-first, inline team
+hashtag, `[via @handle]` as the final paragraph, sparse/terminal emoji) while
+the facts, vocabulary, teams and orange identity belong to @SRH_Xtra.
 """
 from __future__ import annotations
 
 import json
 import re
 import unicodedata
+import urllib.parse
 
 from our_teams.players import PLAYERS_BY_TEAM
 
-STYLE_PROMPT_VERSION = "srhx-cityxtra-v1"
+STYLE_PROMPT_VERSION = "srhx-cityxtra-v2"
 MAX_TWEET_CHARS = 280
 TARGET_MIN_CHARS = 120
 TARGET_MAX_CHARS = 240
 MAX_HASHTAGS = 2
 MAX_EMOJI = 2
+X_POST_INTENT_BASE = "https://x.com/intent/post?text="
 
 ALLOWED_ANGLE_TYPES = (
     "official", "transfer", "quote", "stat", "milestone",
@@ -73,8 +75,25 @@ _CTA_PATTERNS = (
         ),
         "article-promo CTA",
     ),
+    (re.compile(r"🧵"), "thread emoji"),
+    (re.compile(r"(?m)^\s*\d+\s*/\s*\d+\b"), "thread numbering"),
 )
+_VIA_TAG_RE = re.compile(r"\[\s*via\s+([^\]\n]+?)\s*\]", re.IGNORECASE)
+_UNBRACKETED_VIA_HANDLE_RE = re.compile(r"\bvia\s+@[A-Za-z0-9_]+", re.IGNORECASE)
+_TRAILING_HASHTAG_STACK_RE = re.compile(
+    r"(?<![\w&])(?:#[A-Za-z][A-Za-z0-9_]{0,30}\s*){2,}[\s\W]*$"
+)
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
+_FAN_VOICE_RE = re.compile(
+    r"\b(?:we(?:['’](?:re|ve|ll|d))?|our|ours|us)\b", re.IGNORECASE
+)
+_QUOTE_MARK_RE = re.compile(r'["“”]')
 _DASH_CHARS_RE = re.compile("[\u2010\u2011\u2012\u2013\u2014\u2015]")
+
+
+def build_x_intent_url(draft_text):
+    """X web-intent link that opens the composer with the draft prefilled."""
+    return X_POST_INTENT_BASE + urllib.parse.quote(str(draft_text or ""), safe="")
 
 
 def _clean_space(text):
@@ -107,11 +126,23 @@ def clean_draft_text(text):
         flags=re.IGNORECASE,
     )
     value = re.sub(
+        r"\(\s*via\s+([^)\n]+?)\s*\)",
+        lambda m: f"[via {' '.join(m.group(1).split())}]",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
         r"\[\s*via\s+([^\]\n]+?)\s*\]",
         lambda m: f"[via {' '.join(m.group(1).split())}]",
         value,
         flags=re.IGNORECASE,
     )
+    value = re.sub(r"\n{3,}", "\n\n", value).strip()
+    via_matches = list(_VIA_TAG_RE.finditer(value))
+    if len(via_matches) == 1 and not value[via_matches[0].end():].strip():
+        before = value[:via_matches[0].start()].rstrip()
+        if before:
+            value = before + "\n\n" + via_matches[0].group(0)
     return value.strip()
 
 
@@ -189,22 +220,63 @@ WHAT TO DO
 2. Pick the SINGLE strongest, most newsworthy SRH-relevant angle for one standalone X post.
 3. If no post-worthy SRH angle exists, return has_relevant_angle=false with empty draft_text and evidence_excerpt.
 4. Copy evidence_excerpt VERBATIM from the supplied material (a sentence or short passage that proves the angle).
-5. Write the post in SRHXtra's voice using City Xtra's structure and pacing.
+5. Write the post for @SRH_Xtra, but follow @City_Xtra's house style exactly: same structure, pacing and formatting with Sunrisers facts, teams and hashtags.
 
 TRACKED SUNRISERS PEOPLE AND TEAMS
 {roster}
 
-STYLE (City Xtra structure in SRHXtra identity)
-- Fact-first, label-led, news-wire concise. No emoji-led opening, no fluff, one idea per post.
-- British English. Cricket vocabulary, not football vocabulary.
-- Labels: plain fact by default. Use "BREAKING:" only for a genuinely significant new development. Use "OFFICIAL:" only when the material says the club, league or governing body has confirmed it. Otherwise attribute the report to its source and never turn a rumour into fact.
-- Hashtags: 0-2 maximum, relevant only (for example #SRH, #SEC, #SA20, #IPL, #TheHundred, #WPL, bilateral series tags). Never stuff them.
-- Emoji: 0-2 maximum, normally at the end (🧡 is SRH's house colour; national flags when confirmed; ✅/❌ for confirmed/denied). Never start with an emoji.
-- Source attribution: use "[via @handle]" or "@handle" only when that exact handle appears in the supplied material or verified handles list. If no handle is available, use "[via Source Name]" with the supplied publisher/source name, or omit the tag. Never invent a handle.
-- Quotes: Name: "quote" or Name on topic: "quote"; trim with ... if needed; one quote per post.
-- Stats/milestones: concise factual sentence or short "•" list with numbers and comparison, plus analyst/source credit when supplied.
-- Forbidden: URLs/links, markdown, article-card CTAs (👇/⤵️), "Read the full story", forced "Thoughts?", live minute-by-minute match commentary, personal abuse, and all Manchester City/football terms (#ManCity, #PL, #UCL, Blues, Etihad, Pep, 🩵).
-- Length: aim for {TARGET_MIN_CHARS}-{TARGET_MAX_CHARS} characters; hard maximum {MAX_TWEET_CHARS} characters.
+CITY XTRA HOUSE STYLE (@City_Xtra)
+Match @City_Xtra's format exactly — only the club, competition and facts change to SRH.
+
+Choose one shape:
+A. Breaking/report (label-led):
+BREAKING: <the fact in 1-2 tight sentences; the second sentence adds one key detail.>
+
+[via @handle]
+B. Official confirmation (label-led):
+OFFICIAL: <what the club, league or governing body has announced or confirmed.>
+C. Direct report or quote context (no label):
+<Subject> <the fact in 1-2 sentences.>
+
+[via @handle]
+D. Quote:
+<One context sentence ending with "has confirmed/revealed/said." or similar.>
+
+<Name>: "<trimmed quote>"
+E. Stat/award/milestone/lineup:
+OFFICIAL: <officially confirmed award, record, milestone or lineup fact.>
+F. Multi-item list (only when genuinely listing 3+ items):
+<One intro sentence.>
+
+▪️ <item>
+▪️ <item>
+
+Formatting rules:
+- Start directly with the news. The first words are "BREAKING:", "OFFICIAL:" or the subject. No teaser, no "Report:", no "Rumour:", no "🚨", no emoji at the start.
+- "BREAKING:" only for a genuinely significant fresh development (signing, transfer, major report). Only at the very start. Never for quotes, stats, milestones or throwbacks.
+- "OFFICIAL:" only when the supplied material confirms the club, league or governing body has announced, confirmed, named, signed, appointed or awarded it. Only at the very start.
+- Reported claims always carry a source credit. City Xtra's credit is exactly "[via @handle]" on its own final paragraph, separated from the post by a blank line. Use only a handle verified in the supplied material or verified handles list; never invent one. If no handle is verified, omit the credit (or use "[via Source Name]" only when that exact publisher name is supplied). Never write "(via @handle)" or bare "via @handle".
+- Official club/league announcements usually have no "[via ...]" credit. If the only source is a publisher report, credit that verified handle.
+- Hashtags: weave the team hashtag into the sentence as a natural noun ("#SRH have ...", "his #SEC contract", "the #SRH squad"), the way City Xtra writes "#ManCity". Use 0-1 team hashtag, then at most one competition hashtag at the end only when it adds context (#IPL, #SA20, #TheHundred, #WPL, bilateral series). Total 0-2 hashtags. Never stack hashtags at the end ("#SRH #IPL") and never add a hashtag tail.
+- Emoji: default to none. At most 2, only at the end of the body (never at the start). Use them meaningfully: 🧡 sparingly for SRH, national flags for confirmed players, ✅/❌ for confirmed/denied, 🏆 for trophies/awards.
+- Quotes: context first, blank line, then Name: "<quote>" or Name on topic: "<quote>". Trim with ... if needed. One quote per post, exact wording from the material.
+- British English, neutral wire-service tone. Teams take plural verbs ("#SRH have", "Sunrisers Hyderabad are"). No fan voice ("we", "our", "us"), no hype ("massive", "huge", "here we go"), no exclamation marks outside quotes, no rhetorical questions.
+- Forbidden: URLs/links, markdown, article-card CTAs (👇/⤵️), "Read the full story", forced "Thoughts?", live minute-by-minute commentary, thread numbering/🧵, personal abuse, and all Manchester City/football terms (#ManCity, #PL, #UCL, Blues, Etihad, Pep, 🩵).
+- Length: aim for {TARGET_MIN_CHARS}-{TARGET_MAX_CHARS} characters; hard maximum {MAX_TWEET_CHARS} characters. Shorten secondary detail rather than cutting a fact mid-sentence.
+- One standalone post, text only. Paragraphs separated by a blank line; no trailing spaces.
+
+FORMAT EXAMPLES (format only — never copy placeholder names, clubs or facts):
+BREAKING: #SRH are set to sign <player> from <club>. An agreement on personal terms is in place and the <role> will join for the new season.
+
+[via @Reporter]
+
+OFFICIAL: #SRH have confirmed the signing of <player> on a <length> deal.
+
+OFFICIAL: <player> has been named #SRH Player of the Season. 🏆
+
+<player> has confirmed he will be available for the next match.
+
+<player>: "<quote>"
 
 OUTPUT
 Return one JSON object only, with exactly these keys:
@@ -213,7 +285,7 @@ Return one JSON object only, with exactly these keys:
 - "angle_summary": short explanation of the chosen SRH angle (plain string)
 - "evidence_excerpt": verbatim supporting passage from the supplied material (empty when no angle)
 - "draft_text": the final post text, text only (empty when no angle)
-- "source_handle": the source @handle if one is verified in the material, otherwise empty string
+- "source_handle": the source @handle if one is verified and cited in draft_text, otherwise empty string
 """
 
 
@@ -330,12 +402,15 @@ def clean_and_validate_generation(result, story, article):
         errors.append("evidence_excerpt is not verbatim in the supplied material")
 
     allowed_handles = allowed_handles_for_material(story, article)
+    draft_handles = extract_handles(draft)
     if source_handle:
         bare_source = source_handle.lstrip("@")
         if not re.fullmatch(r"@?[A-Za-z0-9_]{1,15}", source_handle):
             errors.append("source_handle is not a valid X handle")
         elif bare_source.casefold() not in allowed_handles:
             errors.append(f"source_handle @{bare_source} is not verified in the supplied material")
+        elif bare_source.casefold() not in {h.casefold() for h in draft_handles}:
+            errors.append(f"source_handle @{bare_source} is not cited in draft_text")
 
     char_count = len(draft)
     if char_count > MAX_TWEET_CHARS:
@@ -380,7 +455,29 @@ def clean_and_validate_generation(result, story, article):
             ):
                 errors.append(f"{label}: is not appropriate for angle_type {angle_type}")
 
-    draft_handles = extract_handles(draft)
+    via_tags = list(_VIA_TAG_RE.finditer(draft))
+    if len(via_tags) > 1:
+        errors.append("use only one [via @handle] source credit")
+    elif len(via_tags) == 1:
+        if not draft[via_tags[0].end():].strip():
+            if not draft[:via_tags[0].start()].strip():
+                errors.append("draft_text needs a post body before the source credit")
+        else:
+            errors.append("source credit [via @handle] must be the final paragraph")
+    if _UNBRACKETED_VIA_HANDLE_RE.search(_VIA_TAG_RE.sub("", draft)):
+        errors.append("source credit must use [via @handle] bracket format")
+
+    via_match = via_tags[0] if via_tags else None
+    body_text = draft[:via_match.start()].rstrip() if via_match else draft
+    if _TRAILING_HASHTAG_STACK_RE.search(body_text):
+        errors.append("do not stack hashtags at the end; weave the team hashtag into the sentence")
+
+    unquoted_text = _QUOTED_SPAN_RE.sub(" ", draft)
+    if _FAN_VOICE_RE.search(unquoted_text):
+        errors.append("draft_text uses fan voice; keep City Xtra's neutral news tone")
+    if angle_type == "quote" and not _QUOTE_MARK_RE.search(draft):
+        errors.append("quote posts must contain a quoted passage in quotation marks")
+
     for handle in draft_handles:
         if handle.casefold() not in allowed_handles:
             errors.append(f"draft_text cites unverified handle @{handle}")

@@ -55,9 +55,9 @@ graph TD
 
 ### D. AI draft pipeline (`ai_writer/`)
 - **Article reader**: resolves direct and Google News links, fetches public http/https pages only (private/loopback/link-local IPs blocked, redirects re-validated per hop, timeouts/response size capped, no cookies/proxy env), extracts main text/metadata/handles, and falls back to RSS title+summary on paywall or extraction failure. The full article body is never stored.
-- **Gemini writer**: one `generateContent` request per story with JSON output mode, untrusted-data fences around article text, a style prompt derived from City Xtra pacing in SRHXtra voice, and at most one repair retry. All model output is validated deterministically before storage.
-- **Validation**: 280-char cap, 0–2 hashtags and emoji, no links/markdown/article CTAs, banned non-SRH terms, verified handles only, labels only when justified, and `evidence_excerpt` must appear verbatim in the source material. No SRH angle → `skipped` (`no_relevant_angle`), never regenerated.
-- **No publishing**: drafts are text-only and review-only; no X API calls or credentials exist in the pipeline.
+- **Gemini writer**: one `generateContent` request per story with JSON output mode, untrusted-data fences around article text, a City Xtra house-style prompt using SRH facts/identity (label-led, inline team hashtag, `[via @handle]` final paragraph, neutral tone), and at most one repair retry. All model output is validated deterministically before storage.
+- **Validation**: 280-char cap, 0–2 hashtags and emoji, no trailing hashtag stacks, `[via @handle]` only as the final paragraph, neutral news tone (no fan voice), no links/markdown/article CTAs, banned non-SRH terms, verified handles only, labels only when justified, and `evidence_excerpt` must appear verbatim in the source material. No SRH angle → `skipped` (`no_relevant_angle`), never regenerated.
+- **No publishing**: drafts are text-only and review-only; no X API calls or credentials exist in the pipeline. The Drafts tab builds an `x.com/intent/post?text=...` link so the reviewer can open X's composer prefilled and press Post manually.
 
 ---
 
@@ -66,6 +66,6 @@ graph TD
 - **Look**: warm daylight colours with big readable type.
 - **4 friendly tabs**:
   1. **📡 Latest news**: big top story, story cards, little timeline.
-  2. **✍️ Drafts**: review queue with status, angle, source, evidence, copyable draft text, and manual posted/discarded marks.
+  2. **✍️ Drafts**: review queue with status, angle, source, evidence, copyable draft text, an **Open on X** prefilled-composer link, and manual posted/discarded marks.
   3. **📋 Matches**: live match list → playing squads checked against our players; live first, finished gone; links and TV guides.
   4. **👥 Our squads**: every player card, team by team, with role, country flag, coach and captain marks.
