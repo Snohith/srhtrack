@@ -51,11 +51,11 @@ graph TD
   In plain words: one story about two players is filed under both names, but never twice under the same name.
 - **Newest first**: each story carries its exact moment as a number, so sorting is simple.
 - **Tidying**: stories older than 24 hours are recycled (`throw_away_old_stories()`).
-- **Draft queue (`post_drafts`)**: one row per normalized story key, separate from the raw `news` table. States: `queued → processing → draft | skipped | rejected | failed`, then reviewer `posted | discarded`. Queued rows are bounded (newest 100, waiting max 36h); attempts capped at 3 with a 15-minute cooldown; old non-active rows purged after 30 days.
+- **Draft queue (`post_drafts`)**: one row per normalized story key, separate from the raw `news` table. States: `queued → processing → draft | skipped | rejected | failed`, then reviewer `posted | discarded`. Queued rows are bounded (newest 100, waiting max 36h); attempts capped at 3 with a 15-minute cooldown; transient Gemini outages return a row to `queued` with a 2-minute backoff without spending an attempt; failed rows can be requeued from the Drafts tab; old non-active rows purged after 30 days.
 
 ### D. AI draft pipeline (`ai_writer/`)
 - **Article reader**: resolves direct and Google News links, fetches public http/https pages only (private/loopback/link-local IPs blocked, redirects re-validated per hop, timeouts/response size capped, no cookies/proxy env), extracts main text/metadata/handles, and falls back to RSS title+summary on paywall or extraction failure. The full article body is never stored.
-- **Gemini writer**: one `generateContent` request per story with JSON output mode, untrusted-data fences around article text, a City Xtra house-style prompt using SRH facts/identity (label-led, inline team hashtag, `[via @handle]` final paragraph, neutral tone), and at most one repair retry. All model output is validated deterministically before storage.
+- **Gemini writer**: one `generateContent` request per story with JSON output mode, low-latency thinking settings, 10s/60s connect/read timeouts, one bounded jittered retry for transient 5xx/429/connection errors, untrusted-data fences around article text, a City Xtra house-style prompt using SRH facts/identity (label-led, inline team hashtag, `[via @handle]` final paragraph, neutral tone), and at most one repair retry. All model output is validated deterministically before storage.
 - **Validation**: 280-char cap, 0–2 hashtags and emoji, no trailing hashtag stacks, `[via @handle]` only as the final paragraph, neutral news tone (no fan voice), no links/markdown/article CTAs, banned non-SRH terms, verified handles only, labels only when justified, and `evidence_excerpt` must appear verbatim in the source material. No SRH angle → `skipped` (`no_relevant_angle`), never regenerated.
 - **No publishing**: drafts are text-only and review-only; no X API calls or credentials exist in the pipeline. The Drafts tab builds an `x.com/intent/post?text=...` link so the reviewer can open X's composer prefilled and press Post manually.
 
@@ -66,6 +66,6 @@ graph TD
 - **Look**: warm daylight colours with big readable type.
 - **4 friendly tabs**:
   1. **📡 Latest news**: big top story, story cards, little timeline.
-  2. **✍️ Drafts**: review queue with status, angle, source, evidence, copyable draft text, an **Open on X** prefilled-composer link, and manual posted/discarded marks.
+  2. **✍️ Drafts**: review queue with status, angle, source, evidence, copyable draft text, an **Open on X** prefilled-composer link, manual posted/discarded marks, and a requeue button for failed drafts.
   3. **📋 Matches**: live match list → playing squads checked against our players; live first, finished gone; links and TV guides.
   4. **👥 Our squads**: every player card, team by team, with role, country flag, coach and captain marks.

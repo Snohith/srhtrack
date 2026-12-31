@@ -29,6 +29,7 @@ from saved_stories.story_storage import (
     set_up_story_box, get_latest_stories, search_stories, throw_away_old_stories,
     read_saved_fact, save_a_fact,
     get_post_drafts, count_post_drafts_by_status, update_post_draft_status,
+    retry_post_draft,
 )
 from helpers.dates_and_times import show_indian_time, what_time_is_it_in_india_now, INDIAN_TIME
 from our_teams.website_look import (
@@ -381,18 +382,18 @@ with tab_drafts:
     st.caption(
         f"Review queue · {_draft_counts.get('draft', 0)} ready · "
         f"{_draft_counts.get('queued', 0)} queued · "
-        f"{_draft_counts.get('failed', 0)} retrying · "
+        f"{_draft_counts.get('failed', 0)} failed · "
         f"{_draft_counts.get('skipped', 0)} skipped · "
         f"{_draft_counts.get('rejected', 0)} rejected"
     )
     draft_filter = st.selectbox(
         "Show drafts",
-        ["Ready for review", "Waiting & retrying", "Skipped & rejected", "Posted & discarded", "All"],
+        ["Ready for review", "Waiting & failed", "Skipped & rejected", "Posted & discarded", "All"],
         key="draft_status_filter",
     )
     _draft_filter_statuses = {
         "Ready for review": ["draft"],
-        "Waiting & retrying": ["queued", "processing", "failed"],
+        "Waiting & failed": ["queued", "processing", "failed"],
         "Skipped & rejected": ["skipped", "rejected"],
         "Posted & discarded": ["posted", "discarded"],
         "All": None,
@@ -440,6 +441,17 @@ with tab_drafts:
                 st.caption(f"Last issue: {row['error_message']}")
             if row.get("extraction_note"):
                 st.caption(f"Reading note: {row['extraction_note']}")
+            if row_status == "failed":
+                _, _retry_col, _ = st.columns([2, 1.4, 1.6])
+                with _retry_col:
+                    if st.button(
+                        "Retry on next check",
+                        key=f"draft_retry_{row['id']}",
+                        use_container_width=True,
+                        help="Puts this story back in the queue. The next news check retries it with a fresh attempt budget.",
+                    ):
+                        retry_post_draft(row["id"])
+                        st.rerun()
             if row_status == "draft":
                 _draft_col_x, _draft_col_post, _draft_col_discard, _ = st.columns([1.2, 1.4, 1, 2.4])
                 with _draft_col_x:

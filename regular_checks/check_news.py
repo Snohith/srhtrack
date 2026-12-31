@@ -38,6 +38,7 @@ def run_news_cycle():
         "skipped": 0,
         "rejected": 0,
         "failed": 0,
+        "deferred": 0,
         "paused": False,
         "outcomes": [],
     }

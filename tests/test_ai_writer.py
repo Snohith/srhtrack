@@ -12,6 +12,7 @@ import json
 import urllib.parse
 
 import pytest
+import requests
 
 from ai_writer import article_reader as ar
 from ai_writer import draft_pipeline as dp
@@ -97,6 +98,37 @@ class _FakeResponse:
         self.closed = True
 
 
+class _FakeSession:
+    """Mimics requests.Session without accepting unsupported get() kwargs."""
+
+    def __init__(self, get_handler):
+        self._get_handler = get_handler
+        self.trust_env = True
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.closed = True
+        return False
+
+    def get(self, url, headers=None, timeout=None, stream=None, allow_redirects=None):
+        return self._get_handler(url)
+
+
+def _install_fake_sessions(monkeypatch, get_handler):
+    sessions = []
+
+    def make_session():
+        session = _FakeSession(get_handler)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(ar.requests, "Session", make_session)
+    return sessions
+
+
 # ── Article reader ───────────────────────────────────────────────────────────
 
 def test_extract_article_from_html_gets_body_metadata_and_handles():
@@ -167,36 +199,66 @@ def test_validate_public_url_blocks_private_unsafe_and_nonstandard_urls(monkeypa
     assert (ok, reason) == (False, "private_ip")
 
 
+def test_new_public_session_disables_env_proxy_configuration(monkeypatch):
+    created = []
+
+    class _SpySession:
+        def __init__(self):
+            self.trust_env = True
+            self.closed = False
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            self.closed = True
+            return False
+
+    monkeypatch.setattr(ar.requests, "Session", _SpySession)
+    with ar._new_public_session() as session:
+        assert session.trust_env is False
+    assert created == [session]
+    assert session.closed is True
+
+
 def test_fetch_revalidates_redirects_and_blocks_private_targets(monkeypatch):
     calls = []
     monkeypatch.setattr(ar, "resolve_host_ips", lambda host, port: [PUBLIC_IP])
 
-    def fake_get(url, **kwargs):
+    def fake_get(url):
         calls.append(url)
         return _FakeResponse(status_code=302, headers={"Location": "http://127.0.0.1/admin"})
 
-    monkeypatch.setattr(ar.requests, "get", fake_get)
+    sessions = _install_fake_sessions(monkeypatch, fake_get)
     with pytest.raises(ar.ArticleFetchError, match="private_ip"):
         ar._fetch_html_safely("https://example.com/story")
     assert calls == ["https://example.com/story"]
+    assert len(sessions) == 1
+    assert sessions[0].trust_env is False
+    assert sessions[0].closed is True
 
 
 def test_fetch_rejects_non_html_and_truncates_large_responses(monkeypatch):
     monkeypatch.setattr(ar, "resolve_host_ips", lambda host, port: [PUBLIC_IP])
 
-    def pdf_get(url, **kwargs):
-        return _FakeResponse(status_code=200, headers={"Content-Type": "application/pdf"})
-
-    monkeypatch.setattr(ar.requests, "get", pdf_get)
+    sessions = _install_fake_sessions(
+        monkeypatch,
+        lambda url: _FakeResponse(
+            status_code=200, headers={"Content-Type": "application/pdf"}
+        ),
+    )
     with pytest.raises(ar.ArticleFetchError, match="not_html"):
         ar._fetch_html_safely("https://example.com/file")
+    assert sessions[0].trust_env is False
+    assert sessions[0].closed is True
 
     huge = _FakeResponse(
         status_code=200,
         headers={"Content-Type": "text/html; charset=utf-8"},
         chunks=[b"a" * 6000, b"b" * 6000, b"c" * 6000],
     )
-    monkeypatch.setattr(ar.requests, "get", lambda url, **kwargs: huge)
+    sessions = _install_fake_sessions(monkeypatch, lambda url: huge)
     data, final_url, truncated = ar._fetch_html_safely(
         "https://example.com/story", max_bytes=10000
     )
@@ -204,6 +266,8 @@ def test_fetch_rejects_non_html_and_truncates_large_responses(monkeypatch):
     assert len(data) == 10000
     assert final_url == "https://example.com/story"
     assert huge.closed is True
+    assert sessions[0].trust_env is False
+    assert sessions[0].closed is True
 
 
 def test_google_news_links_decode_and_scan_redirect_page(monkeypatch):
@@ -504,14 +568,141 @@ def test_call_gemini_json_posts_expected_request_and_parses_fenced_json(monkeypa
     assert captured["headers"]["x-goog-api-key"] == "sk-secret-test"
     assert captured["json"]["systemInstruction"]["parts"][0]["text"] == "system text"
     assert captured["json"]["contents"][0]["parts"][0]["text"] == "user text"
-    assert captured["json"]["generationConfig"]["responseMimeType"] == "application/json"
+    config = captured["json"]["generationConfig"]
+    assert config["responseMimeType"] == "application/json"
+    assert config["maxOutputTokens"] == gw.GEMINI_MAX_OUTPUT_TOKENS
+    assert config["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert "temperature" not in config
     assert "sk-secret-test" not in json.dumps(captured["json"])
     assert "sk-secret-test" not in captured["url"]
-    assert captured["timeout"] == gw.GEMINI_TIMEOUT_SECS
+    assert captured["timeout"] == gw.GEMINI_TIMEOUT
+    assert captured["timeout"] == (
+        gw.GEMINI_CONNECT_TIMEOUT_SECS,
+        gw.GEMINI_READ_TIMEOUT_SECS,
+    )
+
+
+def test_generation_config_sets_thinking_per_model_family():
+    flash = gw._generation_config("gemini-3.8-flash")
+    assert flash["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert "temperature" not in flash
+
+    prefixed = gw._generation_config("models/gemini-3.8-flash")
+    assert prefixed["thinkingConfig"] == {"thinkingLevel": "low"}
+
+    legacy_flash = gw._generation_config("gemini-2.5-flash")
+    assert legacy_flash["thinkingConfig"] == {"thinkingBudget": 0}
+
+    unknown = gw._generation_config("custom-model")
+    assert "thinkingConfig" not in unknown
+    assert "temperature" not in unknown
+
+
+def test_call_gemini_json_retries_transient_http_with_backoff(monkeypatch):
+    sleeps = []
+    responses = [
+        _FakeResponse(503, json_body={"error": {"status": "UNAVAILABLE"}}),
+        _FakeResponse(
+            200,
+            json_body={
+                "candidates": [{
+                    "content": {"parts": [{"text": '{"has_relevant_angle": true}'}]}
+                }]
+            },
+        ),
+    ]
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return responses.pop(0)
+
+    monkeypatch.setattr(gw.requests, "post", fake_post)
+    monkeypatch.setattr(gw.time, "sleep", sleeps.append)
+    parsed = gw.call_gemini_json(
+        "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+    )
+    assert parsed == {"has_relevant_angle": True}
+    assert len(calls) == 2
+    assert len(sleeps) == 1
+    assert gw.GEMINI_RETRY_BASE_SECS <= sleeps[0] <= (
+        gw.GEMINI_RETRY_BASE_SECS + gw.GEMINI_RETRY_JITTER_SECS
+    )
+
+
+def test_call_gemini_json_marks_persistent_503_transient_after_bounded_retries(monkeypatch):
+    calls = []
+    sleeps = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return _FakeResponse(
+            status_code=503,
+            json_body={"error": {"status": "UNAVAILABLE"}},
+        )
+
+    monkeypatch.setattr(gw.requests, "post", fake_post)
+    monkeypatch.setattr(gw.time, "sleep", sleeps.append)
+    with pytest.raises(gw.GeminiError) as excinfo:
+        gw.call_gemini_json(
+            "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        )
+    assert excinfo.value.http_status == 503
+    assert excinfo.value.transient is True
+    assert excinfo.value.is_config_error is False
+    assert "503" in str(excinfo.value) and "UNAVAILABLE" in str(excinfo.value)
+    assert len(calls) == gw.GEMINI_REQUEST_ATTEMPTS
+    assert len(sleeps) == gw.GEMINI_REQUEST_ATTEMPTS - 1
+
+
+def test_call_gemini_json_treats_timeouts_as_transient_without_extra_wait(monkeypatch):
+    sleeps = []
+    calls = []
+
+    def timeout_post(url, **kwargs):
+        calls.append(url)
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(gw.requests, "post", timeout_post)
+    monkeypatch.setattr(gw.time, "sleep", sleeps.append)
+    with pytest.raises(gw.GeminiError) as excinfo:
+        gw.call_gemini_json(
+            "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        )
+    assert str(excinfo.value) == "Gemini request failed (ReadTimeout)"
+    assert excinfo.value.transient is True
+    assert excinfo.value.is_config_error is False
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_call_gemini_json_retries_connection_errors_once(monkeypatch):
+    sleeps = []
+    calls = []
+
+    def reset_post(url, **kwargs):
+        calls.append(url)
+        raise requests.exceptions.ConnectionError("connection reset")
+
+    monkeypatch.setattr(gw.requests, "post", reset_post)
+    monkeypatch.setattr(gw.time, "sleep", sleeps.append)
+    with pytest.raises(gw.GeminiError) as excinfo:
+        gw.call_gemini_json(
+            "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        )
+    assert str(excinfo.value) == "Gemini request failed (ConnectionError)"
+    assert excinfo.value.transient is True
+    assert len(calls) == gw.GEMINI_REQUEST_ATTEMPTS
+    assert len(sleeps) == gw.GEMINI_REQUEST_ATTEMPTS - 1
 
 
 def test_call_gemini_json_surfaces_safe_http_errors(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(gw.time, "sleep", sleeps.append)
+    calls = []
+
     def fake_post(url, **kwargs):
+        calls.append(url)
         return _FakeResponse(
             status_code=401,
             json_body={"error": {"status": "UNAUTHENTICATED", "message": "bad key sk-secret-test"}},
@@ -522,9 +713,15 @@ def test_call_gemini_json_surfaces_safe_http_errors(monkeypatch):
         gw.call_gemini_json("s", "u", settings={"api_key": "sk-secret-test", "model": "gemini-3.8-flash"})
     assert excinfo.value.http_status == 401
     assert excinfo.value.is_config_error is True
+    assert excinfo.value.transient is False
     assert "sk-secret-test" not in str(excinfo.value)
+    assert len(calls) == 1
+    assert sleeps == []
+
+    rate_limited_calls = []
 
     def fake_rate_limited(url, **kwargs):
+        rate_limited_calls.append(url)
         return _FakeResponse(
             status_code=429,
             json_body={"error": {"status": "RESOURCE_EXHAUSTED"}},
@@ -535,7 +732,10 @@ def test_call_gemini_json_surfaces_safe_http_errors(monkeypatch):
         gw.call_gemini_json("s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"})
     assert excinfo.value.http_status == 429
     assert excinfo.value.is_config_error is False
+    assert excinfo.value.transient is True
     assert "RESOURCE_EXHAUSTED" in str(excinfo.value)
+    assert len(rate_limited_calls) == gw.GEMINI_REQUEST_ATTEMPTS
+    assert len(sleeps) == gw.GEMINI_REQUEST_ATTEMPTS - 1
 
 
 def test_generate_post_draft_accepts_clean_output_in_one_request(monkeypatch):
@@ -624,7 +824,7 @@ def test_story_is_never_regenerated_after_skip_or_discard(isolated_db):
 
 
 def test_claim_retry_cooldown_and_max_attempts(isolated_db):
-    draft_id = isolated_db.enqueue_post_story(STORY)
+    draft_id = isolated_db.enqueue_post_story(STORY, now=1000.0)
     first = isolated_db.claim_next_post_draft(now=1000.0)
     assert first["id"] == draft_id and first["attempts"] == 1
     assert isolated_db.finish_post_draft(draft_id, "failed", error_message="Gemini HTTP 503", now=1000.0)
@@ -640,7 +840,7 @@ def test_claim_retry_cooldown_and_max_attempts(isolated_db):
 
 
 def test_stale_processing_claim_is_reclaimed(isolated_db):
-    draft_id = isolated_db.enqueue_post_story(STORY)
+    draft_id = isolated_db.enqueue_post_story(STORY, now=1000.0)
     assert isolated_db.claim_next_post_draft(now=1000.0)["id"] == draft_id
     reclaimed = isolated_db.claim_next_post_draft(
         now=1000.0 + isolated_db.POST_DRAFT_STALE_PROCESSING_SECS + 1
@@ -649,13 +849,45 @@ def test_stale_processing_claim_is_reclaimed(isolated_db):
 
 
 def test_release_claim_does_not_spend_attempt(isolated_db):
-    draft_id = isolated_db.enqueue_post_story(STORY)
+    draft_id = isolated_db.enqueue_post_story(STORY, now=1000.0)
     isolated_db.claim_next_post_draft(now=1000.0)
     assert isolated_db.release_post_draft_claim(draft_id, "Gemini HTTP 401", now=1000.0)
     row = isolated_db.get_post_drafts(statuses=["queued"])[0]
     assert row["attempts"] == 0
     assert row["status"] == "queued"
     assert "401" in row["error_message"]
+
+
+def test_release_claim_can_defer_retry_until_backoff_elapses(isolated_db):
+    draft_id = isolated_db.enqueue_post_story(STORY, now=1000.0)
+    isolated_db.claim_next_post_draft(now=1000.0)
+    assert isolated_db.release_post_draft_claim(
+        draft_id, "Gemini HTTP 503 UNAVAILABLE", now=1000.0, retry_after_secs=120.0
+    )
+    assert isolated_db.claim_next_post_draft(now=1050.0) is None
+    row = isolated_db.get_post_drafts(statuses=["queued"])[0]
+    assert row["attempts"] == 0
+    assert row["status"] == "queued"
+    assert "503" in row["error_message"]
+    reclaimed = isolated_db.claim_next_post_draft(now=1121.0)
+    assert reclaimed["id"] == draft_id and reclaimed["attempts"] == 1
+
+
+def test_retry_post_draft_requeues_only_failed_rows_with_fresh_budget(isolated_db):
+    draft_id = isolated_db.enqueue_post_story(STORY, now=1000.0)
+    assert isolated_db.retry_post_draft(draft_id) is False  # queued rows untouched
+    isolated_db.claim_next_post_draft(now=1000.0)
+    isolated_db.finish_post_draft(
+        draft_id, "failed", error_message="Gemini HTTP 503", now=1000.0
+    )
+    assert isolated_db.retry_post_draft(draft_id, now=2000.0) is True
+    assert isolated_db.retry_post_draft(draft_id, now=2000.0) is False
+    row = isolated_db.get_post_drafts(statuses=["queued"])[0]
+    assert row["id"] == draft_id
+    assert row["attempts"] == 0
+    assert row["error_message"] is None
+    claimed = isolated_db.claim_next_post_draft(now=2000.0)
+    assert claimed["id"] == draft_id and claimed["attempts"] == 1
 
 
 def test_queue_is_bounded_and_waiting_rows_expire(isolated_db):
@@ -691,7 +923,7 @@ def test_forget_old_post_drafts_purges_expired_queued_rows(isolated_db):
 
 
 def test_finish_rejected_never_stores_draft_or_evidence(isolated_db):
-    draft_id = isolated_db.enqueue_post_story(STORY)
+    draft_id = isolated_db.enqueue_post_story(STORY, now=1000.0)
     isolated_db.claim_next_post_draft(now=1000.0)
     assert isolated_db.finish_post_draft(
         draft_id,
@@ -719,9 +951,9 @@ def test_review_status_and_forget_old_post_drafts(isolated_db, monkeypatch):
     story_a = dict(STORY, story_key="a", title="A")
     story_b = dict(STORY, story_key="b", title="B")
     story_c = dict(STORY, story_key="c", title="C")
-    id_a = isolated_db.enqueue_post_story(story_a)
-    id_b = isolated_db.enqueue_post_story(story_b)
-    id_c = isolated_db.enqueue_post_story(story_c)
+    id_a = isolated_db.enqueue_post_story(story_a, now=1000.0)
+    id_b = isolated_db.enqueue_post_story(story_b, now=1000.0)
+    id_c = isolated_db.enqueue_post_story(story_c, now=1000.0)
 
     # queued rows cannot be marked posted directly
     assert isolated_db.update_post_draft_status(id_c, "posted") is False
@@ -874,17 +1106,49 @@ def test_pipeline_gemini_failure_marks_failed_for_bounded_retry(isolated_db, mon
     monkeypatch.setattr(dp, "read_article_for_story", lambda story: dict(ARTICLE))
 
     def _fail(story, article, settings=None):
-        raise gw.GeminiError("Gemini HTTP 429 RESOURCE_EXHAUSTED", http_status=429)
+        raise gw.GeminiResponseError("Gemini returned invalid JSON")
 
     monkeypatch.setattr(dp, "generate_post_draft", _fail)
     summary = dp.run_draft_pipeline(max_drafts=1)
     assert summary["failed"] == 1 and summary["drafted"] == 0
     row = isolated_db.get_post_drafts(statuses=["failed"])[0]
     assert row["attempts"] == 1
-    assert "429" in row["error_message"]
+    assert "invalid JSON" in row["error_message"]
     # immediate next batch respects the cooldown and does not retry yet
     again = dp.run_draft_pipeline(max_drafts=1)
     assert again["processed"] == 0
+
+
+def test_pipeline_transient_gemini_issue_defers_without_spending_attempts(isolated_db, monkeypatch):
+    _enable_gemini(monkeypatch)
+    isolated_db.enqueue_post_story(STORY)
+    second = dict(STORY, story_key="second-story", title="Second story")
+    isolated_db.enqueue_post_story(second)
+    monkeypatch.setattr(dp, "read_article_for_story", lambda story: dict(ARTICLE))
+    calls = []
+
+    def _unavailable(story, article, settings=None):
+        calls.append(story["story_key"])
+        raise gw.GeminiError(
+            "Gemini HTTP 503 UNAVAILABLE", http_status=503, transient=True
+        )
+
+    monkeypatch.setattr(dp, "generate_post_draft", _unavailable)
+    summary = dp.run_draft_pipeline(max_drafts=5)
+    assert summary["deferred"] == 2
+    assert summary["processed"] == 2  # stops after two consecutive transient failures
+    assert summary["failed"] == 0 and summary["paused"] is False
+    assert len(calls) == 2
+    counts = isolated_db.count_post_drafts_by_status()
+    assert counts == {"queued": 2}
+    queued = isolated_db.get_post_drafts(statuses=["queued"])
+    assert all(r["attempts"] == 0 for r in queued)
+    assert all("503" in (r["error_message"] or "") for r in queued)
+
+    assert dp.run_draft_pipeline(max_drafts=5)["processed"] == 0  # cooling down
+    later = max(r["updated_ts"] for r in queued) + 1.0
+    reclaimed = isolated_db.claim_next_post_draft(now=later)
+    assert reclaimed is not None and reclaimed["attempts"] == 1
 
 
 def test_pipeline_config_error_pauses_and_requeues_without_spending_attempt(isolated_db, monkeypatch):

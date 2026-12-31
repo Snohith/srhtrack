@@ -2,8 +2,9 @@
 
 One story is claimed at a time from `post_drafts`, its linked article is read
 safely, Gemini drafts or skips it, and the outcome is stored back on the same
-row. Failures are retried with a cooldown up to the storage attempt limit.
-Nothing here talks to X/Twitter.
+row. Permanent failures are retried with a cooldown up to the storage attempt
+limit; transient Gemini outages return the story to the queue with a short
+backoff without spending an attempt. Nothing here talks to X/Twitter.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from ai_writer.gemini_writer import (
 )
 from helpers.log_books import news_diary, problems_diary
 from saved_stories.story_storage import (
+    POST_DRAFT_TRANSIENT_BACKOFF_SECS,
     claim_next_post_draft,
     finish_post_draft,
     release_post_draft_claim,
@@ -67,6 +69,18 @@ def _handle_gemini_failure(row, article_info, exc):
         release_post_draft_claim(draft_id, message)
         problems_diary.error(f"AI drafting paused (configuration issue): {message}")
         return {"id": draft_id, "status": "config_error", "error": message}
+    if getattr(exc, "transient", False):
+        release_post_draft_claim(
+            draft_id,
+            message,
+            retry_after_secs=POST_DRAFT_TRANSIENT_BACKOFF_SECS,
+        )
+        news_diary.warning(
+            f"AI drafting deferred after transient Gemini issue for "
+            f"'{str(row.get('source_title') or '')[:60]}' ({message}); "
+            f"it stays queued for the next cycle."
+        )
+        return {"id": draft_id, "status": "deferred", "error": message}
     finish_post_draft(
         draft_id,
         "failed",
@@ -147,6 +161,7 @@ def run_draft_pipeline(max_drafts=None):
         "skipped": 0,
         "rejected": 0,
         "failed": 0,
+        "deferred": 0,
         "paused": False,
         "outcomes": [],
     }
@@ -164,6 +179,7 @@ def run_draft_pipeline(max_drafts=None):
     except (TypeError, ValueError):
         limit = 3
 
+    consecutive_deferred = 0
     for _ in range(limit):
         row = claim_next_post_draft()
         if not row:
@@ -184,13 +200,22 @@ def run_draft_pipeline(max_drafts=None):
         status = outcome.get("status")
         if status == "draft":
             summary["drafted"] += 1
+            consecutive_deferred = 0
         elif status == "skipped":
             summary["skipped"] += 1
+            consecutive_deferred = 0
         elif status == "rejected":
             summary["rejected"] += 1
+            consecutive_deferred = 0
         elif status == "config_error":
             summary["paused"] = True
             break
+        elif status == "deferred":
+            summary["deferred"] += 1
+            consecutive_deferred += 1
+            if consecutive_deferred >= 2:
+                break
         elif status == "failed":
             summary["failed"] += 1
+            consecutive_deferred = 0
     return summary

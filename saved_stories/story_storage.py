@@ -462,6 +462,7 @@ def save_a_fact(key: str, value: str):
 POST_DRAFT_MAX_ATTEMPTS = 3
 POST_DRAFT_RETRY_COOLDOWN_SECS = 900.0
 POST_DRAFT_STALE_PROCESSING_SECS = 600.0
+POST_DRAFT_TRANSIENT_BACKOFF_SECS = 120.0
 POST_DRAFT_KEEP_DAYS = 30.0
 POST_DRAFT_MAX_QUEUED = 100
 POST_DRAFT_QUEUED_MAX_AGE_SECS = 36 * 3600.0
@@ -569,12 +570,13 @@ def claim_next_post_draft(
             )
             cursor.execute(
                 """SELECT id FROM post_drafts
-                   WHERE status = 'queued'
+                   WHERE (status = 'queued' AND updated_ts <= ?)
                       OR (status = 'failed' AND attempts < ? AND updated_ts <= ?)
                       OR (status = 'processing' AND attempts < ? AND updated_ts <= ?)
                    ORDER BY story_ts DESC, id ASC
                    LIMIT 1""",
                 (
+                    now,
                     int(max_attempts),
                     retry_before,
                     int(max_attempts),
@@ -603,13 +605,19 @@ def claim_next_post_draft(
         return None
 
 
-def release_post_draft_claim(draft_id, error_message=None, now=None):
+def release_post_draft_claim(draft_id, error_message=None, now=None, retry_after_secs=0.0):
     """Returns a claimed row to the queue without spending one of its attempts.
 
     Used when the failure is configuration-wide (for example an invalid Gemini
-    key or model name) rather than a problem with this story.
+    key or model name) or a transient Gemini outage (503/timeout) rather than a
+    problem with this story. `retry_after_secs` briefly defers the row so a
+    burst of errors does not immediately claim it again.
     """
     now = time.time() if now is None else float(now)
+    try:
+        retry_after = max(0.0, float(retry_after_secs or 0.0))
+    except (TypeError, ValueError):
+        retry_after = 0.0
     try:
         with closing(open_story_box()) as conn:
             cursor = conn.cursor()
@@ -619,12 +627,36 @@ def release_post_draft_claim(draft_id, error_message=None, now=None):
                        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
                        error_message = ?, updated_ts = ?, updated_at = CURRENT_TIMESTAMP
                    WHERE id = ? AND status = 'processing'""",
-                (str(error_message or "")[:300], now, draft_id),
+                (str(error_message or "")[:300], now + retry_after, draft_id),
             )
             conn.commit()
             return cursor.rowcount > 0
     except Exception as e:
         problems_diary.error(f"Error releasing post draft claim: {e}")
+        return False
+
+
+def retry_post_draft(draft_id, now=None):
+    """Puts a failed draft back in the queue with a fresh attempt budget."""
+    now = time.time() if now is None else float(now)
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE post_drafts
+                   SET status = 'queued', attempts = 0, error_message = NULL,
+                       skip_reason = NULL, rejection_reason = NULL,
+                       draft_text = NULL, char_count = 0,
+                       angle_type = NULL, angle_summary = NULL,
+                       evidence_excerpt = NULL,
+                       updated_ts = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status = 'failed'""",
+                (now, draft_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+    except Exception as e:
+        problems_diary.error(f"Error retrying post draft: {e}")
         return False
 
 

@@ -154,6 +154,13 @@ def _clip_text(text, limit=ARTICLE_MAX_CHARS):
     return clipped.rstrip()
 
 
+def _new_public_session():
+    """A fresh requests session that ignores proxy/netrc environment config."""
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 def _fetch_html_safely(
     url,
     max_bytes=ARTICLE_MAX_BYTES,
@@ -166,50 +173,50 @@ def _fetch_html_safely(
         ok, reason = validate_public_url(current)
         if not ok:
             raise ArticleFetchError(reason)
-        try:
-            response = requests.get(
-                current,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
-                },
-                timeout=timeout,
-                stream=True,
-                allow_redirects=False,
-                trust_env=False,
-            )
-        except Exception as exc:
-            raise ArticleFetchError(f"request_{type(exc).__name__}") from exc
-        try:
-            status = int(getattr(response, "status_code", 0) or 0)
-            headers = getattr(response, "headers", {}) or {}
-            location = headers.get("Location") or headers.get("location")
-            if status in (301, 302, 303, 307, 308) and location:
-                current = urljoin(current, str(location).strip())
-                continue
-            if status != 200:
-                raise ArticleFetchError(f"http_{status}")
-            content_type = str(headers.get("Content-Type") or headers.get("content-type") or "")
-            media_type = content_type.split(";", 1)[0].strip().lower()
-            if media_type and media_type not in _ALLOWED_CONTENT_TYPES:
-                raise ArticleFetchError("not_html")
-            chunks = []
-            total = 0
-            truncated = False
-            for chunk in response.iter_content(8192):
-                if not chunk:
+        with _new_public_session() as session:
+            try:
+                response = session.get(
+                    current,
+                    headers={
+                        "User-Agent": USER_AGENT,
+                        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+                    },
+                    timeout=timeout,
+                    stream=True,
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                raise ArticleFetchError(f"request_{type(exc).__name__}") from exc
+            try:
+                status = int(getattr(response, "status_code", 0) or 0)
+                headers = getattr(response, "headers", {}) or {}
+                location = headers.get("Location") or headers.get("location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    current = urljoin(current, str(location).strip())
                     continue
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= max_bytes:
-                    truncated = True
-                    break
-            data = b"".join(chunks)[:max_bytes]
-            return data, current, truncated
-        finally:
-            close = getattr(response, "close", None)
-            if callable(close):
-                close()
+                if status != 200:
+                    raise ArticleFetchError(f"http_{status}")
+                content_type = str(headers.get("Content-Type") or headers.get("content-type") or "")
+                media_type = content_type.split(";", 1)[0].strip().lower()
+                if media_type and media_type not in _ALLOWED_CONTENT_TYPES:
+                    raise ArticleFetchError("not_html")
+                chunks = []
+                total = 0
+                truncated = False
+                for chunk in response.iter_content(8192):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= max_bytes:
+                        truncated = True
+                        break
+                data = b"".join(chunks)[:max_bytes]
+                return data, current, truncated
+            finally:
+                close = getattr(response, "close", None)
+                if callable(close):
+                    close()
     raise ArticleFetchError("too_many_redirects")
 
 

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import time
 
 import requests
 
@@ -23,17 +25,24 @@ from helpers.log_books import news_diary
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_TIMEOUT_SECS = 45
-GEMINI_MAX_OUTPUT_TOKENS = 2048
+GEMINI_CONNECT_TIMEOUT_SECS = 10
+GEMINI_READ_TIMEOUT_SECS = 60
+GEMINI_TIMEOUT = (GEMINI_CONNECT_TIMEOUT_SECS, GEMINI_READ_TIMEOUT_SECS)
+GEMINI_MAX_OUTPUT_TOKENS = 8192
+GEMINI_REQUEST_ATTEMPTS = 2
+GEMINI_RETRY_BASE_SECS = 1.0
+GEMINI_RETRY_JITTER_SECS = 0.5
+GEMINI_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_MAX_DRAFTS_PER_CYCLE = 3
 
 
 class GeminiError(Exception):
     """Safe-to-log Gemini failure (never includes the API key)."""
 
-    def __init__(self, message, http_status=None):
+    def __init__(self, message, http_status=None, transient=False):
         super().__init__(message)
         self.http_status = http_status
+        self.transient = bool(transient)
 
     @property
     def is_config_error(self):
@@ -126,6 +135,29 @@ def _model_url(model):
     return f"{GEMINI_API_BASE}/{name}:generateContent"
 
 
+def _generation_config(model):
+    """JSON output plus the low-latency thinking setting the model supports."""
+    config = {
+        "responseMimeType": "application/json",
+        "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
+    }
+    name = str(model or "").strip().lower()
+    if name.startswith("models/"):
+        name = name[len("models/"):]
+    if name.startswith(("gemini-3", "gemini-4", "gemini-helium")):
+        # Gemini 3.8 Flash defaults to medium thinking, which is slow for a
+        # short social post and burns the output cap before the JSON reply.
+        config["thinkingConfig"] = {"thinkingLevel": "low"}
+    elif name.startswith("gemini-2.5-flash"):
+        config["thinkingConfig"] = {"thinkingBudget": 0}
+    return config
+
+
+def _retry_wait_secs(attempt):
+    base = GEMINI_RETRY_BASE_SECS * (2 ** attempt)
+    return base + random.uniform(0, GEMINI_RETRY_JITTER_SECS)
+
+
 def _extract_candidate_text(payload):
     candidates = payload.get("candidates") or []
     if not candidates:
@@ -143,7 +175,9 @@ def _extract_candidate_text(payload):
             texts.append(str(text))
     combined = "\n".join(texts).strip()
     if not combined:
-        raise GeminiResponseError("Gemini returned empty text")
+        finish_reason = str(candidates[0].get("finishReason") or "").strip()
+        suffix = f" ({finish_reason})" if finish_reason else ""
+        raise GeminiResponseError(f"Gemini returned empty text{suffix}")
     return combined
 
 
@@ -171,47 +205,69 @@ def call_gemini_json(system_instruction, user_prompt, settings=None):
     api_key = str(settings.get("api_key") or "").strip()
     if not api_key:
         raise GeminiError("Gemini API key is not configured")
-    url = _model_url(settings.get("model") or DEFAULT_GEMINI_MODEL)
+    model = settings.get("model") or DEFAULT_GEMINI_MODEL
+    url = _model_url(model)
     request_body = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.35,
-            "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
-        },
+        "generationConfig": _generation_config(model),
     }
-    try:
-        response = requests.post(
-            url,
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-            },
-            json=request_body,
-            timeout=GEMINI_TIMEOUT_SECS,
-        )
-    except Exception as exc:
-        raise GeminiError(f"Gemini request failed ({type(exc).__name__})") from exc
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status != 200:
-        detail = ""
+    for attempt in range(GEMINI_REQUEST_ATTEMPTS):
         try:
-            error_body = response.json()
-            error_obj = error_body.get("error") if isinstance(error_body, dict) else None
-            if isinstance(error_obj, dict):
-                raw_status = str(error_obj.get("status") or "").strip()
-                if re.fullmatch(r"[A-Z0-9_]{1,40}", raw_status):
-                    detail = f" {raw_status}"
-        except Exception:
-            pass
-        raise GeminiError(f"Gemini HTTP {status}{detail}".strip(), http_status=status)
-    try:
-        payload = response.json()
-    except Exception as exc:
-        raise GeminiResponseError("Gemini response was not JSON") from exc
-    text = _extract_candidate_text(payload)
-    return parse_json_reply(text)
+            response = requests.post(
+                url,
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                json=request_body,
+                timeout=GEMINI_TIMEOUT,
+            )
+        except Exception as exc:
+            transient = isinstance(exc, requests.exceptions.RequestException)
+            error = GeminiError(
+                f"Gemini request failed ({type(exc).__name__})",
+                transient=transient,
+            )
+            # A connection failure fails fast and is worth one quick retry; a
+            # read timeout already waited the full read budget and is deferred
+            # to the next queue cycle instead of blocking the page again.
+            if (
+                isinstance(exc, requests.exceptions.ConnectionError)
+                and attempt + 1 < GEMINI_REQUEST_ATTEMPTS
+            ):
+                time.sleep(_retry_wait_secs(attempt))
+                continue
+            raise error from exc
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status != 200:
+            detail = ""
+            try:
+                error_body = response.json()
+                error_obj = error_body.get("error") if isinstance(error_body, dict) else None
+                if isinstance(error_obj, dict):
+                    raw_status = str(error_obj.get("status") or "").strip()
+                    if re.fullmatch(r"[A-Z0-9_]{1,40}", raw_status):
+                        detail = f" {raw_status}"
+            except Exception:
+                pass
+            transient = status in GEMINI_TRANSIENT_HTTP_STATUSES
+            error = GeminiError(
+                f"Gemini HTTP {status}{detail}".strip(),
+                http_status=status,
+                transient=transient,
+            )
+            if transient and attempt + 1 < GEMINI_REQUEST_ATTEMPTS:
+                time.sleep(_retry_wait_secs(attempt))
+                continue
+            raise error
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise GeminiResponseError("Gemini response was not JSON") from exc
+        text = _extract_candidate_text(payload)
+        return parse_json_reply(text)
+    raise GeminiError("Gemini request failed")
 
 
 def generate_post_draft(story, article, settings=None):
