@@ -312,11 +312,30 @@ def test_web_scraper_fallback_availability():
 
 
 def test_abhishek_porel_not_matched_to_sharma():
-    """'Abhishek Porel' (Bengal) must NOT match Abhishek Sharma (precision)."""
+    """'Abhishek Porel' must match Porel (alternate spelling), not Abhishek Sharma."""
     matches = find_our_players_in_story("Bengal Pick Abhishek Porel For Ranji Trophy Opener")
     names = [m["player_name"] for m in matches]
     assert "Abhishek Sharma" not in names, f"False positive: Abhishek Porel matched {names}"
-    print("✅ Abhishek Porel precision: no false match to Abhishek Sharma.")
+    assert "Abishek Porel" in names, f"Expected Abishek Porel alias match, got {names}"
+    print("✅ Abhishek Porel precision: matches Porel, not Abhishek Sharma.")
+
+
+def test_2027_roster_updates():
+    """Departed players are no longer tracked; 2027 signings are."""
+    departed_text = (
+        "Travis Head, Harshal Patel, Liam Livingstone, Kamindu Mendis, "
+        "Dilshan Madhushanka, Jaydev Unadkat and Nandre Burger played a friendly"
+    )
+    departed = {m["player_name"] for m in find_our_players_in_story(departed_text)}
+    assert departed == set(), f"Departed players still tracked: {departed}"
+
+    signed_text = (
+        "Khaleel, Shai Hope, Hetmyer, Rachin and Abishek Porel star for Sunrisers Hyderabad"
+    )
+    signed = {m["player_name"] for m in find_our_players_in_story(signed_text)}
+    expected = {"Khaleel Ahmed", "Shai Hope", "Shimron Hetmyer", "Rachin Ravindra", "Abishek Porel"}
+    assert expected <= signed, f"Missing 2027 signings: {expected - signed}"
+    print("✅ 2027 roster updates: departed players removed, new signings tracked.")
 
 
 def test_ishan_porel_not_matched_to_kishan():

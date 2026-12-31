@@ -166,10 +166,10 @@ def test_strict_squad_matching_no_false_positives():
     # ...while true roster names (full, initial, or nickname variants) match.
     good = {m["player_name"] for m in md.find_our_players_in_match_squad(
         ["Pat Cummins", "P Cummins", "Mitchell Marsh", "Phoebe Litchfield",
-         "Abrar Ahmed", "Kamindu Mendis", "Eshan Malinga", "Quinton De Kock",
+         "Abrar Ahmed", "Shai Hope", "Eshan Malinga", "Quinton De Kock",
          "Marco Jansen", "Jordan Hermann"])}
     for want in ["Pat Cummins", "Mitch Marsh", "Phoebe Litchfield",
-                 "Abrar Ahmed", "Kamindu Mendis", "Eshan Malinga",
+                 "Abrar Ahmed", "Shai Hope", "Eshan Malinga",
                  "Quinton De Kock", "Marco Jansen", "Jordan Hermann"]:
         assert want in good, (want, good)
     print("✅ Strict squad matching: full names hit, lookalikes rejected.")

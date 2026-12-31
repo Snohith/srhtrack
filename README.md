@@ -44,7 +44,7 @@ Live: [https://srhtrack.streamlit.app/](https://srhtrack.streamlit.app/)
 ```
 sunrisers-news-hub/             # friendly names, Python >= 3.9
 ├── app.py                      # the website you see: 3 tabs, news checks, sidebar
-├── data/squadofsunrisers.xlsx  # our player list: 88 rows, 86 players, 4 teams
+├── data/squadofsunrisers.xlsx  # our player list: 87 rows, 4 teams
 ├── squadofsunrisers.xlsx       # backup copy at the top level
 ├── news_collectors/
 │   ├── collect_news.py         # NEWS_WEBSITES (268 sites), check + keep-ours pipeline

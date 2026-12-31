@@ -94,26 +94,25 @@ PLAYER_NICKNAMES = [
     {"name": "Salil Arora", "pattern": r'\b(salil arora|salil)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Wicket-keeper batter"},
     {"name": "Heinrich Klaasen", "pattern": r'\bklaasen\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "South Africa", "role": "Wicket-keeper batter"},
     {"name": "Pat Cummins", "pattern": r'\bcummins\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "Australia", "role": "All-rounder / Captain"},
-    {"name": "Travis Head", "pattern": r'\btravis head\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "Australia", "role": "Opening batter"},
     # NOTE: bare first-name aliases below use negative lookaheads to avoid
     # surname collisions with unrelated cricketers sharing the first name:
-    # Abhishek Porel (Bengal), Abhishek Nayar (coach), Ishan Porel (Bengal
-    # pacer). E.g. "Bengal Pick Abhishek Porel" must NOT match Abhishek
-    # Sharma, while "Abhishek and Ishan starred" still matches both SRH stars.
+    # Abhishek Porel (now an SRH player, tracked separately below), Abhishek
+    # Nayar (coach), Ishan Porel (Bengal pacer). E.g. "Bengal Pick Abhishek
+    # Porel" must NOT match Abhishek Sharma, while "Abhishek and Ishan
+    # starred" still matches both SRH stars.
     {"name": "Abhishek Sharma", "pattern": r'\b(abhishek sharma|abhishek(?!\s+(porel|nayar)))\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "All-rounder"},
     {"name": "Ishan Kishan", "pattern": r'\b(ishan kishan|ishan(?!\s+porel))\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Wicket-keeper batter"},
     {"name": "Nitish Kumar Reddy", "pattern": r'\b(nitish kumar reddy|nitish reddy)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "All-rounder"},
-    {"name": "Harshal Patel", "pattern": r'\b(harshal patel|harshal)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "All-rounder / Pace bowler"},
-    {"name": "Liam Livingstone", "pattern": r'\blivingstone\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "England", "role": "All-rounder"},
-    {"name": "Gerald Coetzee", "pattern": r'\bcoetzee\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "South Africa", "role": "Fast bowler"},
-    {"name": "Kamindu Mendis", "pattern": r'\b(kamindu mendis|kamindu)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "Sri Lanka", "role": "All-rounder"},
-    {"name": "Dilshan Madhushanka", "pattern": r'\b(dilshan madhushanka|dilshan madushanka|madhushanka|madushanka)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "Sri Lanka", "role": "Fast bowler"},
-    {"name": "Jaydev Unadkat", "pattern": r'\bunadkat\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Fast bowler"},
     {"name": "R Smaran", "pattern": r'\b(r smaran|smaran ravichandran|smaran)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Batter"},
-    {"name": "RS Ambrish", "pattern": r'\b(rs ambrish|r\.s\. ambrish|ambrish)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "All-rounder / Bowler"},
     {"name": "Daniel Vettori", "pattern": r'\b(daniel vettori|dan vettori|vettori)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "New Zealand", "role": "Head Coach"},
     {"name": "Harsh Dubey", "pattern": r'\b(harsh dubey)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "All-rounder"},
     {"name": "Eshan Malinga", "pattern": r'\b(eshan malinga)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "Sri Lanka", "role": "Bowler"},
+    {"name": "Khaleel Ahmed", "pattern": r'\b(khaleel ahmed|khaleel)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Bowler"},
+    {"name": "Bailapudi Yeswanth", "pattern": r'\b(bailapudi yeswanth|b yeswanth|yeswanth)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Bowler"},
+    {"name": "Shai Hope", "pattern": r'\b(shai hope)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "West Indies", "role": "Wicket-keeper batter"},
+    {"name": "Abishek Porel", "pattern": r'\b(abishek porel|abhishek porel)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "India", "role": "Wicket-keeper batter"},
+    {"name": "Shimron Hetmyer", "pattern": r'\b(shimron hetmyer|hetmyer)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "West Indies", "role": "Batter"},
+    {"name": "Rachin Ravindra", "pattern": r'\b(rachin ravindra|rachin)\b', "team_key": "SRH", "franchise": "Sunrisers Hyderabad", "country": "New Zealand", "role": "All-rounder"},
 
     # ── Sunrisers Eastern Cape (SA20) ───────────────────────────────────────
     {"name": "Quinton De Kock", "pattern": r'\b(quinton de kock|quinton de-kock|de kock|de-kock)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "South Africa", "role": "Wicket-keeper batter"},
@@ -132,8 +131,9 @@ PLAYER_NICKNAMES = [
     {"name": "Adam Milne", "pattern": r'\b(adam milne)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "New Zealand", "role": "Bowler"},
     {"name": "Lewis Gregory", "pattern": r'\b(lewis gregory)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "England", "role": "All-rounder"},
     {"name": "James Coles", "pattern": r'\b(james coles)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "England", "role": "All-rounder"},
-    {"name": "Nandre Burger", "pattern": r'\b(nandre burger)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "South Africa", "role": "Bowler"},
+    {"name": "Beuran Hendricks", "pattern": r'\b(beuran hendricks)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "South Africa", "role": "Bowler"},
     {"name": "Craig Overton", "pattern": r'\b(craig overton)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "England", "role": "All-rounder"},
+    {"name": "Ben Duckett", "pattern": r'\b(ben duckett|duckett)\b', "team_key": "SEC", "franchise": "Sunrisers Eastern Cape", "country": "England", "role": "Batter"},
 
     # ── Sunrisers Leeds Men (The Hundred) ───────────────────────────────────
     {"name": "Zak Crawley", "pattern": r'\b(zak crawley|crawley)\b', "team_key": "Leeds_Men", "franchise": "Sunrisers Leeds Men", "country": "England", "role": "Captain / Batter"},
