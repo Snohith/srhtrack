@@ -312,11 +312,13 @@ try:
 except Exception:
     _draft_counts = {}
 st.html(show_numbers_at_top(_source_count, _player_count, live_count))
+# Keep tab labels static so Streamlit preserves the selected tab across reruns
+# (dynamic counts in labels reset the user back to the first tab after actions).
 tab_news, tab_drafts, tab_schedule, tab_squads = st.tabs([
-    f"Stories ({live_count})",
-    f"Drafts ({_draft_counts.get('draft', 0)})",
+    "Stories",
+    "Drafts",
     "Matches",
-    f"Squads ({_player_count})",
+    "Squads",
 ])
 with tab_news:
     search_query = st.text_input(
