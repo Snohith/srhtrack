@@ -21,7 +21,8 @@ Live: [https://srhtrack.streamlit.app/](https://srhtrack.streamlit.app/)
 1. **Check** — `try_to_download_one_website()` visits each website in `NEWS_WEBSITES` (waits a few seconds, tries twice). Stories older than 24 hours are recycled right away.
 2. **Keep only ours** — `find_our_players_in_story()` keeps stories that mention one of our players (full name like "Abhishek Sharma", or a nickname like "Klaasen") or one of our 4 team names. American sports with similar words are ignored.
 3. **Save** — `save_story()` files the story in our little database. The same story can be filed once *per player it mentions* (so one story about two players shows under both), but never twice for the same player. Stories older than 24 hours are tidied away when the app starts.
-4. **Show** — `app.py` shows 3 friendly tabs: latest news, upcoming matches, and our squads. We check the news every 15 minutes; the page refreshes every 5 minutes.
+4. **Draft** — each fresh story is queued once. Gemini reads the linked article, picks the strongest Sunrisers angle and writes a text-only X post draft for review in the Drafts tab. Nothing is posted to X.
+5. **Show** — `app.py` shows 4 friendly tabs: latest news, AI drafts, upcoming matches, and our squads. We check the news every 15 minutes; the page refreshes every 5 minutes.
 
 ---
 
@@ -30,6 +31,7 @@ Live: [https://srhtrack.streamlit.app/](https://srhtrack.streamlit.app/)
 | Area | What you get |
 |------|----------|
 | Latest news | Big top story + story cards + 10-item timeline, newest first; tap to read the full story |
+| AI X drafts | One text-only X post draft per fresh story, written by Gemini after reading the linked article; review, copy and mark posted or discard in the Drafts tab (nothing posts automatically) |
 | Search | Search across headlines, summaries and player names (`search_stories`) |
 | Team filter | Sidebar filter for all 4 teams; filters news and matches |
 | Upcoming matches | Live match finder (`news_collectors/find_matches.py`): today → next 4 days, playing squads checked against our player list, live matches first (`our_teams/upcoming_matches.py` is the offline backup list) |
@@ -43,9 +45,14 @@ Live: [https://srhtrack.streamlit.app/](https://srhtrack.streamlit.app/)
 
 ```
 sunrisers-news-hub/             # friendly names, Python >= 3.9
-├── app.py                      # the website you see: 3 tabs, news checks, sidebar
+├── app.py                      # the website you see: 4 tabs, news checks, sidebar
 ├── data/squadofsunrisers.xlsx  # our player list: 87 rows, 4 teams
 ├── squadofsunrisers.xlsx       # backup copy at the top level
+├── ai_writer/
+│   ├── article_reader.py       # safe full-article reader (public URLs only, RSS fallback)
+│   ├── draft_style.py          # SRHXtra voice prompt + deterministic draft checks
+│   ├── gemini_writer.py        # Gemini REST call + JSON parsing/repair
+│   └── draft_pipeline.py       # bounded review-only draft queue worker
 ├── news_collectors/
 │   ├── collect_news.py         # NEWS_WEBSITES (268 sites), check + keep-ours pipeline
 │   ├── find_matches.py         # live match list → playing squads vs our players
@@ -56,9 +63,9 @@ sunrisers-news-hub/             # friendly names, Python >= 3.9
 │   └── website_look.py         # colours + story and player cards
 ├── saved_stories/
 │   ├── story_storage.py        # save, find, search and tidy stories
-│   └── tables.sql              # tables: news, players, notes, saved facts
+│   └── tables.sql              # tables: news, players, notes, saved facts, post_drafts
 ├── regular_checks/
-│   └── check_news.py           # check the news once, right now (no setup inside)
+│   └── check_news.py           # shared news cycle: poll feeds, queue/draft posts (no setup inside)
 ├── handy_tools/
 │   └── refresh_player_list.py  # rebuild the Excel player list
 ├── helpers/
@@ -111,6 +118,10 @@ Dependencies: `streamlit`, `feedparser`, `beautifulsoup4`, `requests`, `pandas`,
 | `TELEGRAM_MODE` | `per_article` | `per_article` (overflow → digest) or `digest` (one summary/cycle) |
 | `TELEGRAM_MAX_ALERTS_PER_CYCLE` | `10` | Cap for per-article mode, 1–50 |
 | `TELEGRAM_HEARTBEAT` | `true` | `true` = DM on empty cycles too (~96/day when quiet); `false` = silent unless fresh news |
+| `AI_DRAFTS_ENABLED` | `true` | Master switch for AI X-post drafts |
+| `GEMINI_API_KEY` | _(empty)_ | Google Gemini API key (empty = stories queue but no drafts are generated) |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model used for drafting |
+| `AI_MAX_DRAFTS_PER_CYCLE` | `3` | Max stories drafted per news cycle (1–10) |
 
 Copy `.env.example` to `.env` to customize a deployment. Page auto-reload is fixed at 5 min (`app.py`, JS `setTimeout 300000`); news query cache TTL is 60s.
 
@@ -128,8 +139,17 @@ TELEGRAM_ENABLED = "true"
 TELEGRAM_BOT_TOKEN = "paste-from-BotFather"
 TELEGRAM_CHAT_ID = "your-chat-id"
 TELEGRAM_MODE = "per_article"
+GEMINI_API_KEY = "paste-from-aistudio"
 ```
 The bot can only message you **after you tap START on it once** (Telegram rule — bots can't message first). No channel needed; alerts arrive as DMs from the bot itself.
+
+### AI X drafts (review only)
+
+Every fresh story is queued once by its normalized headline, even when it mentions several players. On the next news cycle `ai_writer/draft_pipeline.py` reads the linked article (public pages only; paywalls or blocked pages fall back to the RSS title and summary), asks Gemini for the strongest Sunrisers angle in SRHXtra's voice using City Xtra's structure and pacing, checks the result (evidence must be verbatim from the source, max 280 characters, 0–2 hashtags and emoji, no links/markdown/article-card CTAs, no Manchester City/football terms, verified handles only), and stores a text-only draft. Nothing is posted to X and no X credentials are used.
+
+1. Get a Google Gemini API key from <https://aistudio.google.com/apikey> and add it as `GEMINI_API_KEY` in `.env` (on Streamlit Community Cloud put it in **Settings → Secrets**).
+2. Restart the app or worker. New stories queue automatically; up to `AI_MAX_DRAFTS_PER_CYCLE` are drafted per 15-minute cycle, and failed calls are tried up to 3 times with a cooldown.
+3. Open the **Drafts** tab to copy the text and mark it posted manually or discard it. Skipped (`no_relevant_angle`), rejected and failed drafts keep their reason visible.
 
 ### Command bot (`/matches` live fixtures + `/refresh` on demand)
 
@@ -145,7 +165,7 @@ Only your `TELEGRAM_CHAT_ID` can issue commands (strangers silently ignored); on
 
 The website only checks news while someone has it open. `.github/workflows/headless-ingest.yml` removes that limit: every 15 min a helper computer runs `handy_tools/nightly_news_job.py` (make tables + `do_one_news_check()` + phone texts). The memory of what we already texted lives in the saved `sunrisers_news.db`, so stories never text twice; overlapping runs cancel each other to keep it safe.
 
-Setup: repo **Settings → Secrets and variables → Actions → New repository secret** — add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (values from your local `.env`). Then trigger one manual run (**Actions → Headless Ingest → Run workflow**) and watch for the DMs. Note: the very first run has no cache, so it delivers a bounded one-time catch-up (cap + digest).
+Setup: repo **Settings → Secrets and variables → Actions → New repository secret** — add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (values from your local `.env`). Add `GEMINI_API_KEY` as well if you want the headless job to generate AI drafts (otherwise stories queue silently). Then trigger one manual run (**Actions → Headless Ingest → Run workflow**) and watch for the DMs. Note: the very first run has no cache, so it delivers a bounded one-time catch-up (cap + digest).
 
 ### Keeping the app awake on Community Cloud
 
@@ -210,7 +230,7 @@ Listed in `news_collectors/collect_news.py` (`NEWS_WEBSITES`; older names like `
 pytest tests/          # or: make test
 ```
 
-`tests/test_system.py` checks: player list vs Excel, skipping copies, one story filed under several players, search, counts, friendly defaults, finding players and teams (nicknames included), diary files, website list, no-copy rules in tables, and that the regular checker never rebuilds the whole box (`check_news.py` must not call `set_up_story_box()`).
+`tests/test_system.py` checks: player list vs Excel, skipping copies, one story filed under several players, search, counts, friendly defaults, finding players and teams (nicknames included), diary files, website list, no-copy rules in tables, and that the regular checker never rebuilds the whole box (`check_news.py` must not call `set_up_story_box()`). `tests/test_ai_writer.py` covers the safe article reader (SSRF/redirect blocks, Google News links, paywall/RSS fallback), Gemini request/response parsing, draft validation rules, queue dedupe/retry limits and the shared news cycle wiring.
 
 ---
 

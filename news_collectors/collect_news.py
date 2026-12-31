@@ -545,7 +545,9 @@ def collect_fresh_stories():
     matched_articles = 0
     stale_discarded  = 0
     new_articles     = []
+    fresh_stories    = []  # one per unique normalized story, regardless of Telegram claim
     seen_stories     = set()  # (title, link): alerts go out once per unique story
+    fresh_story_keys = set()
     news_diary.info(
         f"Starting 24-Hour Ingestion Cycle across {len(NEWS_WEBSITES)} sources..."
     )
@@ -591,6 +593,25 @@ def collect_fresh_stories():
                 )
                 if news_id:
                     total_inserted += 1
+                    fresh_key = make_title_simple_to_compare(title)
+                    if fresh_key and fresh_key not in fresh_story_keys:
+                        fresh_story_keys.add(fresh_key)
+                        fresh_stories.append({
+                            "story_key": fresh_key,
+                            "title": title,
+                            "source": feed_info["name"],
+                            "summary": summary,
+                            "link": link,
+                            "published_at": pub_date,
+                            "pub_timestamp": pub_ts,
+                            "matched_targets": [
+                                {
+                                    "player_name": m.get("player_name"),
+                                    "franchise": m.get("franchise"),
+                                }
+                                for m in matched_targets
+                            ],
+                        })
                     # Alert memory (14d) outlives the 24h news purge: Google
                     # News re-stamps evergreen pages in place (same link,
                     # mutated pubDate), so a re-stored row must not re-alert.
@@ -644,6 +665,7 @@ def collect_fresh_stories():
     # Newest first: feeds arrive in source order, alerts must lead with the
     # freshest story so a catch-up backlog never buries breaking news.
     new_articles.sort(key=lambda a: a.get("pub_timestamp") or 0, reverse=True)
+    fresh_stories.sort(key=lambda a: a.get("pub_timestamp") or 0, reverse=True)
     # Telegram alerts for every fresh article (plus a heartbeat DM on empty
     # cycles) — best-effort, never fails ingest.
     try:
@@ -656,19 +678,23 @@ def collect_fresh_stories():
             news_diary.info(f"Telegram alerts dispatched: {tg['sent']} sent ({tg['mode']}, {tg['reason']}).")
     except Exception as exc:
         problems_diary.warning(f"Telegram hook failed: {type(exc).__name__}.")
-    return _RssResult(total_inserted, failed_feeds, len(NEWS_WEBSITES), new_articles)
+    return _RssResult(
+        total_inserted, failed_feeds, len(NEWS_WEBSITES), new_articles, fresh_stories
+    )
 class _RssResult(int):
     """
     Backwards-compatible return value that behaves like an int (for legacy callers
     that do `count = collect_fresh_stories()` and display it as a number) while also
     carrying the full structured result as attributes.
     """
-    def __new__(cls, inserted, failed_feeds, total_polled, new_articles=None):
+    def __new__(cls, inserted, failed_feeds, total_polled, new_articles=None,
+                fresh_stories=None):
         obj = super().__new__(cls, inserted)
-        obj.inserted     = inserted
-        obj.failed_feeds = failed_feeds
-        obj.total_polled = total_polled
-        obj.new_articles = list(new_articles or [])
+        obj.inserted      = inserted
+        obj.failed_feeds  = failed_feeds
+        obj.total_polled  = total_polled
+        obj.new_articles  = list(new_articles or [])
+        obj.fresh_stories = list(fresh_stories or [])
         return obj
 
 # Old names, kept so older guides and tests still work.

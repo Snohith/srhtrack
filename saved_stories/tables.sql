@@ -97,3 +97,41 @@ CREATE TABLE IF NOT EXISTS alerted_stories (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alerted_stories_target
     ON alerted_stories (title_norm, player_name, franchise);
+
+-- AI X drafts: one row per unique fresh story, keyed by normalized title.
+-- The raw news table stays untouched; drafts live here with their own review
+-- status (queued -> processing -> draft | skipped | rejected | failed,
+-- then draft -> posted | discarded by the reviewer in the dashboard).
+CREATE TABLE IF NOT EXISTS post_drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    story_key TEXT NOT NULL UNIQUE,
+    source_title TEXT NOT NULL,
+    source_name TEXT,
+    source_link TEXT,
+    source_summary TEXT,
+    published_at TEXT,
+    story_ts REAL NOT NULL DEFAULT 0,
+    matched_targets TEXT,
+    article_url TEXT,
+    article_title TEXT,
+    extraction_status TEXT NOT NULL DEFAULT 'pending',
+    extraction_note TEXT,
+    byline TEXT,
+    angle_type TEXT,
+    angle_summary TEXT,
+    evidence_excerpt TEXT,
+    draft_text TEXT,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    skip_reason TEXT,
+    rejection_reason TEXT,
+    error_message TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    model TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    created_ts REAL NOT NULL DEFAULT 0,
+    updated_ts REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_post_drafts_status
+    ON post_drafts (status, story_ts DESC, id ASC);

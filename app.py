@@ -27,7 +27,8 @@ from our_teams.players import PLAYERS_BY_TEAM
 from our_teams.upcoming_matches import UPCOMING_MATCHES
 from saved_stories.story_storage import (
     set_up_story_box, get_latest_stories, search_stories, throw_away_old_stories,
-    read_saved_fact, save_a_fact
+    read_saved_fact, save_a_fact,
+    get_post_drafts, count_post_drafts_by_status, update_post_draft_status,
 )
 from helpers.dates_and_times import show_indian_time, what_time_is_it_in_india_now, INDIAN_TIME
 from our_teams.website_look import (
@@ -45,6 +46,7 @@ from news_collectors.find_matches import (
 )
 try:
     from news_collectors.collect_news import collect_fresh_stories, NEWS_WEBSITES as NEWS_WEBSITES
+    from regular_checks.check_news import run_news_cycle
     _source_count = len(NEWS_WEBSITES)
 except Exception:
     class _FakeResult:
@@ -53,6 +55,8 @@ except Exception:
         total_polled = 0
     def collect_fresh_stories():
         return _FakeResult()
+    def run_news_cycle():
+        return collect_fresh_stories()
     _source_count = 268
 _player_count = len({p["name"] for data in PLAYERS_BY_TEAM.values() for p in data["players"]})
 st.set_page_config(
@@ -125,7 +129,7 @@ def _do_one_news_check_and_refresh(reason):
     on the next tick instead of silently skipping a full interval. A cycle
     only counts as failed when EVERY polled feed failed.
     """
-    result = collect_fresh_stories()
+    result = run_news_cycle()
     try:
         cached_get_recent_news.clear()
         cached_search_news.clear()
@@ -301,9 +305,14 @@ else:
 if hero_fixture:
     st.html(show_next_match_big_box(hero_fixture, status=hero_status))
 live_count = len(cached_get_recent_news(limit=150))
+try:
+    _draft_counts = count_post_drafts_by_status()
+except Exception:
+    _draft_counts = {}
 st.html(show_numbers_at_top(_source_count, _player_count, live_count))
-tab_news, tab_schedule, tab_squads = st.tabs([
+tab_news, tab_drafts, tab_schedule, tab_squads = st.tabs([
     f"Stories ({live_count})",
+    f"Drafts ({_draft_counts.get('draft', 0)})",
     "Matches",
     f"Squads ({_player_count})",
 ])
@@ -353,6 +362,96 @@ with tab_news:
                     "No player updates in the last 24 hours. Check for new stories in the sidebar to look again.",
                 )
             )
+with tab_drafts:
+    st.html(
+        "<p class='srh-section-sub'>AI-written X drafts, one per fresh story. "
+        "Text only — review, copy and post manually. Nothing is sent to X from here.</p>"
+    )
+    try:
+        from ai_writer.gemini_writer import what_are_our_ai_draft_settings
+        _ai_cfg = what_are_our_ai_draft_settings()
+    except Exception:
+        _ai_cfg = {"enabled": False, "api_key": "", "model": ""}
+    if not _ai_cfg.get("enabled"):
+        st.info("AI drafts are switched off. Set AI_DRAFTS_ENABLED=true and GEMINI_API_KEY in .env to turn them on.")
+    elif not _ai_cfg.get("api_key"):
+        st.info("Add GEMINI_API_KEY in .env to start drafting. New stories are still queued for later.")
+    st.caption(
+        f"Review queue · {_draft_counts.get('draft', 0)} ready · "
+        f"{_draft_counts.get('queued', 0)} queued · "
+        f"{_draft_counts.get('failed', 0)} retrying · "
+        f"{_draft_counts.get('skipped', 0)} skipped · "
+        f"{_draft_counts.get('rejected', 0)} rejected"
+    )
+    draft_filter = st.selectbox(
+        "Show drafts",
+        ["Ready for review", "Waiting & retrying", "Skipped & rejected", "Posted & discarded", "All"],
+        key="draft_status_filter",
+    )
+    _draft_filter_statuses = {
+        "Ready for review": ["draft"],
+        "Waiting & retrying": ["queued", "processing", "failed"],
+        "Skipped & rejected": ["skipped", "rejected"],
+        "Posted & discarded": ["posted", "discarded"],
+        "All": None,
+    }[draft_filter]
+    draft_rows = get_post_drafts(limit=100, statuses=_draft_filter_statuses)
+    if not draft_rows:
+        st.html(
+            show_empty_state(
+                "No drafts here yet",
+                "Fresh stories are queued on the next news check. Drafts appear here after Gemini reads the full article.",
+            )
+        )
+    for row in draft_rows:
+        row_status = row.get("status") or "queued"
+        with st.container(border=True):
+            st.markdown(f"**{html_lib.escape(str(row.get('source_title') or ''))}**")
+            _meta_bits = [f"Status: {row_status}"]
+            if row.get("angle_type"):
+                _meta_bits.append(f"Angle: {row['angle_type']}")
+            if row.get("char_count"):
+                _meta_bits.append(f"{row['char_count']}/280 chars")
+            if row.get("extraction_status"):
+                _meta_bits.append(f"Read: {row['extraction_status']}")
+            if row.get("model"):
+                _meta_bits.append(f"Model: {row['model']}")
+            st.caption(" · ".join(_meta_bits))
+            _source_bits = [str(row.get("source_name") or "").strip()]
+            _article_link = str(row.get("article_url") or row.get("source_link") or "").strip()
+            if _article_link:
+                _source_bits.append(_article_link)
+            if any(_source_bits):
+                st.caption("Source: " + " — ".join(b for b in _source_bits if b))
+            if row_status in ("draft", "posted", "discarded") and row.get("draft_text"):
+                st.code(row["draft_text"], language=None)
+            if row.get("angle_summary"):
+                st.caption(f"Angle: {row['angle_summary']}")
+            if row.get("evidence_excerpt"):
+                with st.expander("Why this angle (source evidence)"):
+                    st.text(row["evidence_excerpt"])
+            if row.get("skip_reason"):
+                st.caption(f"Skipped: {str(row['skip_reason']).replace('_', ' ')}")
+            if row.get("rejection_reason"):
+                st.warning(f"Draft rejected by checks: {row['rejection_reason']}")
+            if row.get("error_message") and row_status in ("failed", "queued", "processing"):
+                st.caption(f"Last issue: {row['error_message']}")
+            if row.get("extraction_note"):
+                st.caption(f"Reading note: {row['extraction_note']}")
+            if row_status == "draft":
+                _draft_col_post, _draft_col_discard, _ = st.columns([1, 1, 3])
+                with _draft_col_post:
+                    if st.button("Mark posted (manual)", key=f"draft_posted_{row['id']}"):
+                        update_post_draft_status(row["id"], "posted")
+                        st.rerun()
+                with _draft_col_discard:
+                    if st.button("Discard", key=f"draft_discard_{row['id']}"):
+                        update_post_draft_status(row["id"], "discarded")
+                        st.rerun()
+            elif row_status in ("posted", "discarded"):
+                if st.button("Move back to review", key=f"draft_restore_{row['id']}"):
+                    update_post_draft_status(row["id"], "draft")
+                    st.rerun()
 with tab_schedule:
     base_schedule = [s for s in matchday_fixtures if _fixture_live_status(s) in ["LIVE", "UPCOMING"]]
     live_now = sum(1 for s in base_schedule if _fixture_live_status(s) == "LIVE")

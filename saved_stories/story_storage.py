@@ -8,6 +8,7 @@ Think of this file as a small filing box:
   (so one story about two players appears under both names)
 - phone alerts are remembered for 14 days so you never get the same text twice
 """
+import json
 import os
 import re
 import sqlite3
@@ -242,6 +243,11 @@ def set_up_story_box():
             if "pub_timestamp" not in columns:
                 cursor.execute("ALTER TABLE news ADD COLUMN pub_timestamp REAL DEFAULT 0.0")
                 conn.commit()
+            cursor.execute("PRAGMA table_info(post_drafts)")
+            draft_columns = [c["name"] for c in cursor.fetchall()]
+            if draft_columns and "source_summary" not in draft_columns:
+                cursor.execute("ALTER TABLE post_drafts ADD COLUMN source_summary TEXT")
+                conn.commit()
             cursor.execute("PRAGMA index_list(news)")
             legacy_link_unique = any(
                 row["unique"] and str(row["name"]).startswith("sqlite_autoindex_news")
@@ -303,6 +309,7 @@ def set_up_story_box():
         throw_away_old_stories()
         throw_away_old_notes()
         forget_old_phone_alerts()
+        forget_old_post_drafts()
         storage_diary.info("Database schema & Excel master roster initialised cleanly.")
     except Exception as e:
         problems_diary.error(f"Failed to initialise database: {e}")
@@ -448,6 +455,343 @@ def save_a_fact(key: str, value: str):
             conn.commit()
     except Exception as e:
         problems_diary.error(f"save_a_fact({key}) error: {e}")
+
+
+# ── AI X draft queue ────────────────────────────────────────────────────────
+# One row per unique fresh story. The raw news table stays untouched.
+POST_DRAFT_MAX_ATTEMPTS = 3
+POST_DRAFT_RETRY_COOLDOWN_SECS = 900.0
+POST_DRAFT_STALE_PROCESSING_SECS = 600.0
+POST_DRAFT_KEEP_DAYS = 30.0
+POST_DRAFT_MAX_QUEUED = 100
+POST_DRAFT_QUEUED_MAX_AGE_SECS = 36 * 3600.0
+POST_DRAFT_REVIEWABLE_STATUSES = ("draft", "posted", "discarded")
+POST_DRAFT_FINISH_STATUSES = ("draft", "skipped", "rejected", "failed")
+
+
+def enqueue_post_story(story, now=None):
+    """Adds a fresh story to the draft queue once per normalized story key.
+
+    Returns the new row id, or None when the story is a duplicate, has no
+    usable key, or the queue write fails. Keeps the waiting queue bounded by
+    dropping stale waiting items and keeping only the newest MAX_QUEUED.
+    """
+    story = dict(story or {})
+    story_key = str(
+        story.get("story_key") or make_title_simple_to_compare(story.get("title", ""))
+    ).strip()
+    if not story_key:
+        return None
+    now = time.time() if now is None else float(now)
+    matched_targets = story.get("matched_targets") or []
+    try:
+        story_ts = float(story.get("pub_timestamp") or 0.0)
+    except (TypeError, ValueError):
+        story_ts = 0.0
+    try:
+        with closing(open_story_box()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT OR IGNORE INTO post_drafts
+                   (story_key, source_title, source_name, source_link, source_summary,
+                    published_at, story_ts, matched_targets, status, attempts,
+                    created_at, updated_at, created_ts, updated_ts)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0,
+                           CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)""",
+                (
+                    story_key,
+                    str(story.get("title") or ""),
+                    str(story.get("source") or ""),
+                    str(story.get("link") or ""),
+                    str(story.get("summary") or ""),
+                    str(story.get("published_at") or ""),
+                    story_ts,
+                    json.dumps(matched_targets, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return None
+            row_id = cursor.lastrowid
+            cursor.execute(
+                "DELETE FROM post_drafts WHERE status = 'queued' AND created_ts < ?",
+                (now - POST_DRAFT_QUEUED_MAX_AGE_SECS,),
+            )
+            cursor.execute(
+                """DELETE FROM post_drafts
+                   WHERE status = 'queued'
+                     AND id NOT IN (
+                         SELECT id FROM post_drafts
+                         WHERE status = 'queued'
+                         ORDER BY story_ts DESC, id DESC
+                         LIMIT ?
+                     )""",
+                (POST_DRAFT_MAX_QUEUED,),
+            )
+            cursor.execute("SELECT id FROM post_drafts WHERE id = ?", (row_id,))
+            still_queued = cursor.fetchone() is not None
+            conn.commit()
+            return row_id if still_queued else None
+    except Exception as e:
+        problems_diary.error(f"Error queueing post story: {e}")
+        return None
+
+
+def claim_next_post_draft(
+    max_attempts=POST_DRAFT_MAX_ATTEMPTS,
+    retry_cooldown_secs=POST_DRAFT_RETRY_COOLDOWN_SECS,
+    stale_processing_secs=POST_DRAFT_STALE_PROCESSING_SECS,
+    now=None,
+):
+    """Atomically claims the next eligible queued/retryable story for drafting.
+
+    Queued rows are claimed once. Failed rows are retried after the cooldown
+    while attempts remain; rows abandoned mid-processing are reclaimed after
+    the stale window. Returns a dict row (status='processing') or None.
+    """
+    now = time.time() if now is None else float(now)
+    retry_before = now - float(retry_cooldown_secs)
+    stale_before = now - float(stale_processing_secs)
+    try:
+        with closing(open_story_box()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.cursor()
+            # Abandoned claims that already used all attempts become failed.
+            cursor.execute(
+                """UPDATE post_drafts
+                   SET status = 'failed', error_message = 'stale_processing',
+                       updated_ts = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE status = 'processing' AND updated_ts <= ? AND attempts >= ?""",
+                (now, stale_before, int(max_attempts)),
+            )
+            cursor.execute(
+                """SELECT id FROM post_drafts
+                   WHERE status = 'queued'
+                      OR (status = 'failed' AND attempts < ? AND updated_ts <= ?)
+                      OR (status = 'processing' AND attempts < ? AND updated_ts <= ?)
+                   ORDER BY story_ts DESC, id ASC
+                   LIMIT 1""",
+                (
+                    int(max_attempts),
+                    retry_before,
+                    int(max_attempts),
+                    stale_before,
+                ),
+            )
+            row = cursor.fetchone()
+            if not row:
+                conn.commit()
+                return None
+            row_id = row["id"]
+            cursor.execute(
+                """UPDATE post_drafts
+                   SET status = 'processing', attempts = attempts + 1,
+                       error_message = NULL,
+                       updated_ts = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (now, row_id),
+            )
+            cursor.execute("SELECT * FROM post_drafts WHERE id = ?", (row_id,))
+            claimed = dict(cursor.fetchone())
+            conn.commit()
+            return claimed
+    except Exception as e:
+        problems_diary.error(f"Error claiming post draft: {e}")
+        return None
+
+
+def release_post_draft_claim(draft_id, error_message=None, now=None):
+    """Returns a claimed row to the queue without spending one of its attempts.
+
+    Used when the failure is configuration-wide (for example an invalid Gemini
+    key or model name) rather than a problem with this story.
+    """
+    now = time.time() if now is None else float(now)
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE post_drafts
+                   SET status = 'queued',
+                       attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                       error_message = ?, updated_ts = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status = 'processing'""",
+                (str(error_message or "")[:300], now, draft_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+    except Exception as e:
+        problems_diary.error(f"Error releasing post draft claim: {e}")
+        return False
+
+
+def finish_post_draft(
+    draft_id,
+    status,
+    *,
+    article=None,
+    result=None,
+    draft_text=None,
+    char_count=None,
+    model=None,
+    skip_reason=None,
+    rejection_reason=None,
+    error_message=None,
+    now=None,
+):
+    """Writes the outcome of one drafting attempt and its review metadata."""
+    if status not in POST_DRAFT_FINISH_STATUSES:
+        raise ValueError(f"Unsupported post draft status: {status}")
+    now = time.time() if now is None else float(now)
+    # Only a validated draft may carry post text; rejected/failed rows must not
+    # retain invalid output or unverified evidence.
+    if status in ("rejected", "failed"):
+        result = {}
+    if status != "draft":
+        draft_text = None
+        char_count = 0
+    fields = {
+        "status": status,
+        "updated_ts": now,
+        "draft_text": draft_text,
+        "char_count": char_count if char_count is not None else 0,
+        "model": model,
+        "skip_reason": skip_reason if status == "skipped" else None,
+        "rejection_reason": rejection_reason if status == "rejected" else None,
+        "error_message": error_message if status == "failed" else None,
+    }
+    article = dict(article or {})
+    for column in (
+        "article_url", "article_title", "extraction_status",
+        "extraction_note", "byline",
+    ):
+        if column in article:
+            fields[column] = article.get(column)
+    result = dict(result or {})
+    for column in ("angle_type", "angle_summary", "evidence_excerpt"):
+        if column in result:
+            fields[column] = result.get(column)
+    assignments = (
+        ", ".join(f"{column} = ?" for column in fields.keys())
+        + ", updated_at = CURRENT_TIMESTAMP"
+    )
+    params = [fields[column] for column in fields.keys()] + [draft_id]
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"UPDATE post_drafts SET {assignments} WHERE id = ?",
+                params,
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+    except Exception as e:
+        problems_diary.error(f"Error finishing post draft: {e}")
+        return False
+
+
+def get_post_drafts(limit=100, statuses=None):
+    """Returns stored drafts, pending review first, newest first within a group."""
+    try:
+        limit = max(1, min(500, int(limit)))
+    except (TypeError, ValueError):
+        limit = 100
+    allowed_statuses = {
+        "queued", "processing", "draft", "skipped", "rejected",
+        "failed", "posted", "discarded",
+    }
+    statuses = [s for s in (statuses or []) if s in allowed_statuses]
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            if statuses:
+                placeholders = ", ".join("?" for _ in statuses)
+                cursor.execute(
+                    f"""SELECT * FROM post_drafts
+                        WHERE status IN ({placeholders})
+                        ORDER BY CASE status WHEN 'draft' THEN 0 ELSE 1 END,
+                                 updated_ts DESC, id DESC
+                        LIMIT ?""",
+                    (*statuses, limit),
+                )
+            else:
+                cursor.execute(
+                    """SELECT * FROM post_drafts
+                       ORDER BY CASE status WHEN 'draft' THEN 0 ELSE 1 END,
+                                updated_ts DESC, id DESC
+                       LIMIT ?""",
+                    (limit,),
+                )
+            return [dict(r) for r in cursor.fetchall()]
+    except Exception as e:
+        problems_diary.error(f"Error reading post drafts: {e}")
+        return []
+
+
+def count_post_drafts_by_status():
+    """Returns {status: count} for the drafts dashboard."""
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT status, COUNT(*) AS cnt FROM post_drafts GROUP BY status"
+            )
+            return {r["status"]: r["cnt"] for r in cursor.fetchall()}
+    except Exception as e:
+        problems_diary.error(f"Error counting post drafts: {e}")
+        return {}
+
+
+def update_post_draft_status(draft_id, new_status, now=None):
+    """Moves a reviewable draft to posted/discarded (or back to draft for review)."""
+    if new_status not in POST_DRAFT_REVIEWABLE_STATUSES:
+        return False
+    now = time.time() if now is None else float(now)
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE post_drafts
+                   SET status = ?, updated_ts = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status IN ('draft', 'posted', 'discarded')""",
+                (new_status, now, draft_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+    except Exception as e:
+        problems_diary.error(f"Error updating post draft status: {e}")
+        return False
+
+
+def forget_old_post_drafts(days=POST_DRAFT_KEEP_DAYS, now=None):
+    """Drops old non-active rows and expired waiting rows so the queue stays bounded."""
+    try:
+        now = time.time() if now is None else float(now)
+        cutoff = now - float(days) * 86400.0
+        queued_cutoff = now - POST_DRAFT_QUEUED_MAX_AGE_SECS
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """DELETE FROM post_drafts
+                   WHERE status = 'queued' AND created_ts < ?""",
+                (queued_cutoff,),
+            )
+            expired_queued = cursor.rowcount or 0
+            cursor.execute(
+                """DELETE FROM post_drafts
+                   WHERE status NOT IN ('queued', 'processing', 'draft')
+                     AND updated_ts < ?""",
+                (cutoff,),
+            )
+            purged = expired_queued + (cursor.rowcount or 0)
+            conn.commit()
+            if purged:
+                storage_diary.info(f"Purged {purged} old post draft rows.")
+    except Exception as e:
+        problems_diary.error(f"Error purging old post drafts: {e}")
 
 
 # Old names, kept so older guides, tests and phone alerts still work.

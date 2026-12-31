@@ -1,7 +1,7 @@
 """Nightly 15-minute news check (runs on a helper computer; no browser needed).
 
 Flow: set_up_story_box() (make tables + copy player list + tidy old stories) ->
-do_one_news_check() (visit websites + text phones about fresh stories) -> summary.
+do_one_news_check() (visit websites + text phones + queue/draft AI X posts) -> summary.
 
 set_up_story_box() lives HERE and not in regular_checks/check_news.py: the checker is one-shot
 by design and a test forbids set_up_story_box() inside it. Fresh helper computers are
@@ -38,6 +38,12 @@ def main():
         f"nightly_news_job: {inserted} fresh stories saved; "
         f"{len(new_articles) if new_articles is not None else '?'} alert candidates."
     )
+    ai_drafts = getattr(result, "ai_drafts", None)
+    if isinstance(ai_drafts, dict):
+        print(
+            f"nightly_news_job: {ai_drafts.get('drafted', 0)} new AI drafts ready; "
+            f"{getattr(result, 'queued_drafts', 0)} queued this cycle."
+        )
     try:
         from helpers.phone_alerts import are_phone_alerts_ready
         print(f"nightly_news_job: phone texts {'configured' if are_phone_alerts_ready() else 'UNCONFIGURED (no DMs)'}")

@@ -7,7 +7,8 @@ name: Headless Ingest (15-min Telegram feed)
 # to protect the cached DB.
 # First-ever run has no cache: expect up to TELEGRAM_MAX_ALERTS_PER_CYCLE + 1
 # digest message (one-time catch-up, bounded by the cap).
-# Requires repo Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+# Requires repo Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (and optionally
+# GEMINI_API_KEY for AI X drafts).
 # (repo Settings -> Secrets and variables -> Actions -> New repository secret).
 
 on:
@@ -33,6 +34,9 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       TELEGRAM_MODE: per_article
       TELEGRAM_MAX_ALERTS_PER_CYCLE: "10"
+      AI_DRAFTS_ENABLED: "true"
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: gemini-3.8-flash
 
     steps:
       - name: Check out repository
@@ -55,6 +59,9 @@ jobs:
         run: |
           if [ -z "${{ secrets.TELEGRAM_BOT_TOKEN }}" ] || [ -z "${{ secrets.TELEGRAM_CHAT_ID }}" ]; then
             echo "::warning::TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID repo Secrets missing — ingest runs but sends no DMs."
+          fi
+          if [ -z "${{ secrets.GEMINI_API_KEY }}" ]; then
+            echo "::warning::GEMINI_API_KEY repo Secret missing — stories are queued but AI drafts are not generated."
           fi
 
       - name: Install dependencies
