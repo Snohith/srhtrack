@@ -24,11 +24,11 @@ from ai_writer.draft_style import (
 from helpers.log_books import news_diary
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_CONNECT_TIMEOUT_SECS = 10
-GEMINI_READ_TIMEOUT_SECS = 60
+GEMINI_READ_TIMEOUT_SECS = 90
 GEMINI_TIMEOUT = (GEMINI_CONNECT_TIMEOUT_SECS, GEMINI_READ_TIMEOUT_SECS)
-GEMINI_MAX_OUTPUT_TOKENS = 8192
+GEMINI_MAX_OUTPUT_TOKENS = 16384
 GEMINI_REQUEST_ATTEMPTS = 2
 GEMINI_RETRY_BASE_SECS = 1.0
 GEMINI_RETRY_JITTER_SECS = 0.5
@@ -136,7 +136,7 @@ def _model_url(model):
 
 
 def _generation_config(model):
-    """JSON output plus the low-latency thinking setting the model supports."""
+    """JSON output plus the thinking setting configured for each model family."""
     config = {
         "responseMimeType": "application/json",
         "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
@@ -145,9 +145,9 @@ def _generation_config(model):
     if name.startswith("models/"):
         name = name[len("models/"):]
     if name.startswith(("gemini-3", "gemini-4", "gemini-helium")):
-        # Gemini 3.8 Flash defaults to medium thinking, which is slow for a
-        # short social post and burns the output cap before the JSON reply.
-        config["thinkingConfig"] = {"thinkingLevel": "low"}
+        # High is the deepest thinking level Flash-Lite supports and gives the
+        # draft the most reasoning headroom; the cap includes thinking tokens.
+        config["thinkingConfig"] = {"thinkingLevel": "high"}
     elif name.startswith("gemini-2.5-flash"):
         config["thinkingConfig"] = {"thinkingBudget": 0}
     return config

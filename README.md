@@ -120,7 +120,7 @@ Dependencies: `streamlit`, `feedparser`, `beautifulsoup4`, `requests`, `pandas`,
 | `TELEGRAM_HEARTBEAT` | `true` | `true` = DM on empty cycles too (~96/day when quiet); `false` = silent unless fresh news |
 | `AI_DRAFTS_ENABLED` | `true` | Master switch for AI X-post drafts |
 | `GEMINI_API_KEY` | _(empty)_ | Google Gemini API key (empty = stories queue but no drafts are generated) |
-| `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model used for drafting |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model used for drafting (higher free-tier daily quota) |
 | `AI_MAX_DRAFTS_PER_CYCLE` | `3` | Max stories drafted per news cycle (1–10) |
 
 Copy `.env.example` to `.env` to customize a deployment. Page auto-reload is fixed at 5 min (`app.py`, JS `setTimeout 300000`); news query cache TTL is 60s.
@@ -140,6 +140,7 @@ TELEGRAM_BOT_TOKEN = "paste-from-BotFather"
 TELEGRAM_CHAT_ID = "your-chat-id"
 TELEGRAM_MODE = "per_article"
 GEMINI_API_KEY = "paste-from-aistudio"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 ```
 The bot can only message you **after you tap START on it once** (Telegram rule — bots can't message first). No channel needed; alerts arrive as DMs from the bot itself.
 
@@ -148,7 +149,7 @@ The bot can only message you **after you tap START on it once** (Telegram rule �
 Every fresh story is queued once by its normalized headline, even when it mentions several players. On the next news cycle `ai_writer/draft_pipeline.py` reads the linked article (public pages only; paywalls or blocked pages fall back to the RSS title and summary), asks Gemini for the strongest Sunrisers angle in City Xtra's house style (label-led opening, inline team hashtag, `[via @handle]` as the final paragraph, neutral news tone, sparse terminal emoji) with Sunrisers facts and SRHXtra identity, checks the result (evidence must be verbatim from the source, max 280 characters, 0–2 hashtags and emoji, no trailing hashtag stacks, no links/markdown/article-card CTAs, no Manchester City/football terms, verified handles only), and stores a text-only draft. Nothing is posted to X and no X credentials are used.
 
 1. Get a Google Gemini API key from <https://aistudio.google.com/apikey> and add it as `GEMINI_API_KEY` in `.env` (on Streamlit Community Cloud put it in **Settings → Secrets**).
-2. Restart the app or worker. New stories queue automatically; up to `AI_MAX_DRAFTS_PER_CYCLE` are drafted per 15-minute cycle. Gemini runs with low-latency thinking; transient 5xx/429/connection errors get one short retry in the request, and persistent transient failures (503/timeouts) stay queued for a later cycle with a 2-minute backoff without using up the story's 3 attempts. Other failures retry up to 3 times with a cooldown.
+2. Restart the app or worker. New stories queue automatically; up to `AI_MAX_DRAFTS_PER_CYCLE` are drafted per 15-minute cycle. Gemini 3.5 Flash-Lite runs with high thinking, a 10s connect / 90s read timeout, and a 16k output cap; transient 5xx/429/connection errors get one short retry in the request, and persistent transient failures (503/timeouts) stay queued for a later cycle with a 2-minute backoff without using up the story's 3 attempts. Other failures retry up to 3 times with a cooldown.
 3. Open the **Drafts** tab. **Open on X** loads the draft into X's composer in a new tab (nothing posts until you press Post on X); copy it or mark it posted manually or discard it. Skipped (`no_relevant_angle`), rejected and failed drafts keep their reason visible; failed drafts can be put back in the queue with **Retry on next check**.
 
 ### Command bot (`/matches` live fixtures + `/refresh` on demand)

@@ -558,12 +558,12 @@ def test_call_gemini_json_posts_expected_request_and_parses_fenced_json(monkeypa
     monkeypatch.setattr(gw.requests, "post", fake_post)
     parsed = gw.call_gemini_json(
         "system text", "user text",
-        settings={"api_key": "sk-secret-test", "model": "gemini-3.8-flash"},
+        settings={"api_key": "sk-secret-test", "model": "gemini-3.5-flash-lite"},
     )
     assert parsed == {"has_relevant_angle": False}
     assert captured["url"] == (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-3.8-flash:generateContent"
+        "gemini-3.5-flash-lite:generateContent"
     )
     assert captured["headers"]["x-goog-api-key"] == "sk-secret-test"
     assert captured["json"]["systemInstruction"]["parts"][0]["text"] == "system text"
@@ -571,7 +571,7 @@ def test_call_gemini_json_posts_expected_request_and_parses_fenced_json(monkeypa
     config = captured["json"]["generationConfig"]
     assert config["responseMimeType"] == "application/json"
     assert config["maxOutputTokens"] == gw.GEMINI_MAX_OUTPUT_TOKENS
-    assert config["thinkingConfig"] == {"thinkingLevel": "low"}
+    assert config["thinkingConfig"] == {"thinkingLevel": "high"}
     assert "temperature" not in config
     assert "sk-secret-test" not in json.dumps(captured["json"])
     assert "sk-secret-test" not in captured["url"]
@@ -583,12 +583,16 @@ def test_call_gemini_json_posts_expected_request_and_parses_fenced_json(monkeypa
 
 
 def test_generation_config_sets_thinking_per_model_family():
-    flash = gw._generation_config("gemini-3.8-flash")
-    assert flash["thinkingConfig"] == {"thinkingLevel": "low"}
-    assert "temperature" not in flash
+    assert gw.DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+    flash_lite = gw._generation_config(gw.DEFAULT_GEMINI_MODEL)
+    assert flash_lite["thinkingConfig"] == {"thinkingLevel": "high"}
+    assert "temperature" not in flash_lite
 
-    prefixed = gw._generation_config("models/gemini-3.8-flash")
-    assert prefixed["thinkingConfig"] == {"thinkingLevel": "low"}
+    prefixed = gw._generation_config("models/gemini-3.5-flash-lite")
+    assert prefixed["thinkingConfig"] == {"thinkingLevel": "high"}
+
+    flash = gw._generation_config("gemini-3.8-flash")
+    assert flash["thinkingConfig"] == {"thinkingLevel": "high"}
 
     legacy_flash = gw._generation_config("gemini-2.5-flash")
     assert legacy_flash["thinkingConfig"] == {"thinkingBudget": 0}
@@ -620,7 +624,7 @@ def test_call_gemini_json_retries_transient_http_with_backoff(monkeypatch):
     monkeypatch.setattr(gw.requests, "post", fake_post)
     monkeypatch.setattr(gw.time, "sleep", sleeps.append)
     parsed = gw.call_gemini_json(
-        "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        "s", "u", settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
     )
     assert parsed == {"has_relevant_angle": True}
     assert len(calls) == 2
@@ -645,7 +649,7 @@ def test_call_gemini_json_marks_persistent_503_transient_after_bounded_retries(m
     monkeypatch.setattr(gw.time, "sleep", sleeps.append)
     with pytest.raises(gw.GeminiError) as excinfo:
         gw.call_gemini_json(
-            "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+            "s", "u", settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
         )
     assert excinfo.value.http_status == 503
     assert excinfo.value.transient is True
@@ -667,7 +671,7 @@ def test_call_gemini_json_treats_timeouts_as_transient_without_extra_wait(monkey
     monkeypatch.setattr(gw.time, "sleep", sleeps.append)
     with pytest.raises(gw.GeminiError) as excinfo:
         gw.call_gemini_json(
-            "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+            "s", "u", settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
         )
     assert str(excinfo.value) == "Gemini request failed (ReadTimeout)"
     assert excinfo.value.transient is True
@@ -688,7 +692,7 @@ def test_call_gemini_json_retries_connection_errors_once(monkeypatch):
     monkeypatch.setattr(gw.time, "sleep", sleeps.append)
     with pytest.raises(gw.GeminiError) as excinfo:
         gw.call_gemini_json(
-            "s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"}
+            "s", "u", settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
         )
     assert str(excinfo.value) == "Gemini request failed (ConnectionError)"
     assert excinfo.value.transient is True
@@ -710,7 +714,7 @@ def test_call_gemini_json_surfaces_safe_http_errors(monkeypatch):
 
     monkeypatch.setattr(gw.requests, "post", fake_post)
     with pytest.raises(gw.GeminiError) as excinfo:
-        gw.call_gemini_json("s", "u", settings={"api_key": "sk-secret-test", "model": "gemini-3.8-flash"})
+        gw.call_gemini_json("s", "u", settings={"api_key": "sk-secret-test", "model": "gemini-3.5-flash-lite"})
     assert excinfo.value.http_status == 401
     assert excinfo.value.is_config_error is True
     assert excinfo.value.transient is False
@@ -729,7 +733,7 @@ def test_call_gemini_json_surfaces_safe_http_errors(monkeypatch):
 
     monkeypatch.setattr(gw.requests, "post", fake_rate_limited)
     with pytest.raises(gw.GeminiError) as excinfo:
-        gw.call_gemini_json("s", "u", settings={"api_key": "k", "model": "gemini-3.8-flash"})
+        gw.call_gemini_json("s", "u", settings={"api_key": "k", "model": "gemini-3.5-flash-lite"})
     assert excinfo.value.http_status == 429
     assert excinfo.value.is_config_error is False
     assert excinfo.value.transient is True
@@ -747,7 +751,7 @@ def test_generate_post_draft_accepts_clean_output_in_one_request(monkeypatch):
 
     monkeypatch.setattr(gw, "call_gemini_json", clean_call)
     ok = gw.generate_post_draft(
-        STORY, ARTICLE, settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        STORY, ARTICLE, settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
     )
     assert ok["status"] == "drafted"
     assert len(calls) == 1
@@ -768,7 +772,7 @@ def test_generate_post_draft_repairs_once_then_accepts(monkeypatch):
 
     monkeypatch.setattr(gw, "call_gemini_json", fake_call)
     outcome = gw.generate_post_draft(
-        STORY, ARTICLE, settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        STORY, ARTICLE, settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
     )
     assert outcome["status"] == "drafted"
     assert outcome["repaired"] is True
@@ -789,7 +793,7 @@ def test_generate_post_draft_rejects_after_one_repair_attempt(monkeypatch):
 
     monkeypatch.setattr(gw, "call_gemini_json", always_bad)
     outcome = gw.generate_post_draft(
-        STORY, ARTICLE, settings={"api_key": "k", "model": "gemini-3.8-flash"}
+        STORY, ARTICLE, settings={"api_key": "k", "model": "gemini-3.5-flash-lite"}
     )
     assert outcome["status"] == "rejected"
     assert outcome["repaired"] is True
@@ -983,7 +987,7 @@ def test_review_status_and_forget_old_post_drafts(isolated_db, monkeypatch):
 def _enable_gemini(monkeypatch):
     monkeypatch.setenv("AI_DRAFTS_ENABLED", "true")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     monkeypatch.setenv("AI_MAX_DRAFTS_PER_CYCLE", "3")
 
 
@@ -1012,7 +1016,7 @@ def test_pipeline_end_to_end_stores_draft_without_storing_article_body(isolated_
     assert row["extraction_status"] == "full_article"
     assert row["byline"] == "Staff Writer"
     assert row["article_url"] == "https://example.com/story"
-    assert row["model"] == "gemini-3.8-flash"
+    assert row["model"] == "gemini-3.5-flash-lite"
     assert "FULL_ARTICLE_BODY_SHOULD_NOT_BE_STORED" not in json.dumps(row)
     assert "FULL_ARTICLE_BODY_SHOULD_NOT_BE_STORED" in prompts[0]
     assert "UNTRUSTED ARTICLE DATA" in prompts[0]
@@ -1065,7 +1069,7 @@ def test_pipeline_paywall_fallback_uses_rss_summary(isolated_db, monkeypatch):
             "result": result,
             "reasons": [],
             "char_count": len(VALID_DRAFT),
-            "model": "gemini-3.8-flash",
+            "model": "gemini-3.5-flash-lite",
         }
 
     monkeypatch.setattr(dp, "generate_post_draft", fake_generate)
@@ -1089,7 +1093,7 @@ def test_pipeline_rejected_draft_is_not_saved_as_draft(isolated_db, monkeypatch)
             "result": {"draft_text": "bad draft with URL https://example.com"},
             "reasons": ["draft_text contains a URL"],
             "char_count": 35,
-            "model": "gemini-3.8-flash",
+            "model": "gemini-3.5-flash-lite",
         },
     )
     summary = dp.run_draft_pipeline(max_drafts=1)
