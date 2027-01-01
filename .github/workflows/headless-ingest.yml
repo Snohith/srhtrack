@@ -1,14 +1,16 @@
-name: Headless Ingest (15-min Telegram feed)
+name: Headless Ingest (15-min news + draft DMs)
 
-# Browser-free ingest: runs the RSS sweep + Telegram alerts on GitHub runners,
-# so DMs flow with zero tabs open anywhere. Dedupe state persists via the
-# SQLite file cached between runs — fresh runners are otherwise stateless and
-# every run would resend the last 24h as "new". Overlapping runs are cancelled
-# to protect the cached DB.
-# First-ever run has no cache: expect up to TELEGRAM_MAX_ALERTS_PER_CYCLE + 1
-# digest message (one-time catch-up, bounded by the cap).
-# Requires repo Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (and optionally
-# GEMINI_API_KEY for AI X drafts).
+# Browser-free ingest: runs the RSS sweep, AI draft batch and Telegram draft
+# DMs on GitHub runners, so draft DMs flow with zero tabs open anywhere.
+# Dedupe state persists via the SQLite file cached between runs — fresh
+# runners are otherwise stateless and every run would re-queue and re-text the
+# last 24h of stories as new. Overlapping runs are cancelled to protect the
+# cached DB.
+# First-ever run has no cache: it can draft up to AI_MAX_DRAFTS_PER_CYCLE
+# stories (default 3) and text up to that many draft DMs, bounded by
+# TELEGRAM_MAX_ALERTS_PER_CYCLE.
+# Requires repo Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and
+# GEMINI_API_KEY (without it stories queue but no drafts are drafted or texted).
 # (repo Settings -> Secrets and variables -> Actions -> New repository secret).
 
 on:
@@ -25,7 +27,7 @@ concurrency:
 
 jobs:
   ingest:
-    name: RSS sweep + Telegram alerts
+    name: RSS sweep + AI drafts + Telegram draft DMs
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

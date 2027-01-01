@@ -798,6 +798,30 @@ def update_post_draft_status(draft_id, new_status, now=None):
         return False
 
 
+def discard_all_post_drafts(now=None):
+    """Moves every draft waiting for review to discarded; returns the count.
+
+    Returns None when the database update fails. Only rows with status 'draft'
+    are touched so queued, processing, posted, skipped, rejected and failed
+    rows keep their state and draft text stays available for audit.
+    """
+    now = time.time() if now is None else float(now)
+    try:
+        with closing(open_story_box()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE post_drafts
+                   SET status = 'discarded', updated_ts = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE status = 'draft'""",
+                (now,),
+            )
+            conn.commit()
+            return cursor.rowcount or 0
+    except Exception as e:
+        problems_diary.error(f"Error discarding all post drafts: {e}")
+        return None
+
+
 def forget_old_post_drafts(days=POST_DRAFT_KEEP_DAYS, now=None):
     """Drops old non-active rows and expired waiting rows so the queue stays bounded."""
     try:

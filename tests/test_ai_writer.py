@@ -99,10 +99,11 @@ class _FakeResponse:
 
 
 class _FakeSession:
-    """Mimics requests.Session without accepting unsupported get() kwargs."""
+    """Mimics requests.Session without accepting unsupported request kwargs."""
 
-    def __init__(self, get_handler):
+    def __init__(self, get_handler, post_handler=None):
         self._get_handler = get_handler
+        self._post_handler = post_handler
         self.trust_env = True
         self.closed = False
 
@@ -116,12 +117,24 @@ class _FakeSession:
     def get(self, url, headers=None, timeout=None, stream=None, allow_redirects=None):
         return self._get_handler(url)
 
+    def post(self, url, headers=None, data=None, timeout=None, stream=None, allow_redirects=None):
+        if self._post_handler is None:
+            raise AssertionError("post handler not configured")
+        return self._post_handler(
+            url,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            stream=stream,
+            allow_redirects=allow_redirects,
+        )
 
-def _install_fake_sessions(monkeypatch, get_handler):
+
+def _install_fake_sessions(monkeypatch, get_handler, post_handler=None):
     sessions = []
 
     def make_session():
-        session = _FakeSession(get_handler)
+        session = _FakeSession(get_handler, post_handler=post_handler)
         sessions.append(session)
         return session
 
@@ -161,6 +174,214 @@ def test_extract_article_from_html_gets_body_metadata_and_handles():
     assert "Copyright" not in extracted["text"]
     assert "ESPNcricinfo" in extracted["handles"]
     assert extracted["paywalled"] is False
+
+
+def test_extract_article_uses_jsonld_body_and_metadata_fallbacks():
+    html_bytes = b"""
+    <html><head>
+      <script type="application/ld+json">
+      {"@context": "https://schema.org", "@type": "NewsArticle",
+       "headline": "Sunrisers Hyderabad seal Harry Brook deal",
+       "description": "Sunrisers Hyderabad have signed Harry Brook from Yorkshire.",
+       "datePublished": "2026-12-31T08:00:00Z",
+       "author": {"@type": "Person", "name": "Staff Reporter"},
+       "publisher": {"@type": "Organization", "name": "Cricket Wire"},
+       "articleBody": "Sunrisers Hyderabad have confirmed the signing of Harry Brook on a two-year deal. The club announced the move on Tuesday. Brook said it was a special chance to join the Sunrisers project and play in India."}
+      </script>
+    </head><body><div id="app">Loading...</div></body></html>
+    """
+    extracted = ar.extract_article_from_html(html_bytes, "https://example.com/story")
+    assert extracted["title"] == "Sunrisers Hyderabad seal Harry Brook deal"
+    assert extracted["description"].startswith("Sunrisers Hyderabad have signed Harry Brook")
+    assert extracted["byline"] == "Staff Reporter"
+    assert extracted["site_name"] == "Cricket Wire"
+    assert extracted["published_at"] == "2026-12-31T08:00:00Z"
+    assert "confirmed the signing of Harry Brook" in extracted["text"]
+
+
+def test_extract_article_uses_meta_description_and_blockquote_div_blocks():
+    html_bytes = b"""
+    <html><head><meta property="og:title" content="SRH story">
+      <meta name="description" content="A short summary of the SRH story.">
+    </head><body><article>
+      <div class="article-body">
+        <p>Sunrisers Hyderabad have confirmed the signing of Harry Brook on a two-year deal.</p>
+        <div>This div-only paragraph adds detail about the Sunrisers squad for the new season.</div>
+        <blockquote>Brook said it was a special chance to join the Sunrisers project.</blockquote>
+        <div class="related"><p>Related story that must not appear in the article body at all.</p></div>
+      </div>
+    </article></body></html>
+    """
+    extracted = ar.extract_article_from_html(html_bytes, "https://example.com/story")
+    assert extracted["description"] == "A short summary of the SRH story."
+    assert "div-only paragraph" in extracted["text"]
+    assert "special chance" in extracted["text"]
+    assert "Related story" not in extracted["text"]
+
+
+def test_extract_article_scores_all_content_selectors_instead_of_stopping_early():
+    short = "Sunrisers Hyderabad have confirmed the signing of Harry Brook."
+    long = " ".join(
+        ["Sunrisers Hyderabad have confirmed the signing of Harry Brook on a two-year deal."]
+        + ["The club added more detail about the move and the season ahead."] * 4
+    )
+    html_bytes = f"""
+    <html><body>
+      <div itemprop="articleBody"><p>{short} Extra words to pass the minimum threshold for this early container.</p></div>
+      <div class="article-body"><p>{long}</p></div>
+    </body></html>
+    """.encode()
+    extracted = ar.extract_article_from_html(html_bytes, "https://example.com/story")
+    assert "The club added more detail" in extracted["text"]
+    assert "Extra words to pass" not in extracted["text"]
+
+
+def test_extract_article_flags_paywall_marker_inside_noise_block():
+    html_bytes = b"""
+    <html><body>
+      <article><p>Short preview of a premium SRH report.</p></article>
+      <div class="subscribe">Subscribe to continue reading</div>
+    </body></html>
+    """
+    extracted = ar.extract_article_from_html(html_bytes, "https://example.com/story")
+    assert extracted["paywalled"] is True
+    assert "Subscribe to continue" not in extracted["text"]
+
+
+def test_is_google_news_host_only_matches_google_news_domains():
+    assert ar._is_google_news_host("https://news.google.com/rss/articles/abc") is True
+    assert ar._is_google_news_host("https://news.google.co.uk/rss/articles/abc") is True
+    for url in (
+        "https://news.google.evil.com/rss/articles/abc",
+        "https://google.com/news",
+        "https://notnews.google.com/rss/articles/abc",
+    ):
+        assert ar._is_google_news_host(url) is False, url
+
+
+def test_redirect_resolution_skips_all_google_owned_domains(monkeypatch):
+    monkeypatch.setattr(ar, "resolve_host_ips", lambda host, port: [PUBLIC_IP])
+    target = "https://www.espncricinfo.com/story/srh-sign-brook"
+    html_page = (
+        b'<html><body><a href="https://news.google.com/x">skip1</a>'
+        b'<a href="https://policies.google.co.uk/terms">skip2</a>'
+        b'<a href="https://www.espncricinfo.com/story/srh-sign-brook">story</a>'
+        b"</body></html>"
+    )
+    assert ar._find_redirect_target_in_html(
+        html_page, "https://news.google.com/rss/articles/abc"
+    ) == target
+    token = base64.urlsafe_b64encode(
+        b"\x08\x13\x22" + b"https://policies.google.co.uk/terms"
+    ).decode().rstrip("=")
+    assert ar._decode_google_news_link(
+        f"https://news.google.com/rss/articles/{token}?oc=5"
+    ) == ""
+
+    batch = (
+        json.dumps([
+            ["wrb.fr", "Fbv4je", json.dumps(["garturlres", "https://policies.google.co.uk/terms"])]
+        ])
+        + "\n"
+        + json.dumps([
+            ["wrb.fr", "Fbv4je", json.dumps(["garturlres", target])]
+        ])
+    ).encode()
+    assert ar._parse_google_news_batch_response(batch) == target
+
+
+def test_google_news_batch_posts_safely_and_bounds_response(monkeypatch):
+    calls = []
+
+    def fake_post(url, headers=None, data=None, timeout=None, stream=None, allow_redirects=None):
+        calls.append({
+            "url": url, "headers": headers, "data": data, "timeout": timeout,
+            "stream": stream, "allow_redirects": allow_redirects,
+        })
+        return _FakeResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            chunks=[b"x" * 40_000, b"y" * 40_000],
+        )
+
+    sessions = _install_fake_sessions(monkeypatch, lambda url: None, post_handler=fake_post)
+    raw = ar._post_google_news_batch("payload")
+    assert len(raw) == ar.GOOGLE_NEWS_BATCH_MAX_BYTES
+    assert raw.startswith(b"x" * 40_000)
+    assert calls[0]["url"] == ar._GOOGLE_NEWS_BATCH_URL
+    assert calls[0]["data"] == {"f.req": "payload"}
+    assert calls[0]["timeout"] == ar.ARTICLE_TIMEOUT
+    assert calls[0]["allow_redirects"] is False
+    assert sessions[0].trust_env is False
+    assert sessions[0].closed is True
+
+
+def test_modern_google_news_link_resolves_via_batch_endpoint(monkeypatch):
+    monkeypatch.setattr(ar, "resolve_host_ips", lambda host, port: [PUBLIC_IP])
+    shell = (
+        b'<html><body><c-wiz data-n-a-sg="abcDEF123456" '
+        b'data-n-a-ts="1735689600"></c-wiz></body></html>'
+    )
+    target = "https://www.espncricinfo.com/story/srh-sign-brook"
+    batch_body = b")]}'\n\n" + json.dumps([
+        ["wrb.fr", "Fbv4je", json.dumps(["garturlres", target]), None, None, None, "generic"]
+    ]).encode()
+    captured = {}
+
+    def fake_batch(payload):
+        captured["payload"] = payload
+        return batch_body
+
+    monkeypatch.setattr(ar, "_post_google_news_batch", fake_batch)
+    link = "https://news.google.com/rss/articles/" + "A" * 30
+    assert ar._resolve_google_news_modern(shell, link) == target
+    assert "Fbv4je" in captured["payload"]
+    assert "garturlreq" in captured["payload"]
+    assert "US:en" in captured["payload"]
+
+
+def test_fetch_story_page_resolves_modern_google_news_before_article(monkeypatch):
+    monkeypatch.setattr(ar, "resolve_host_ips", lambda host, port: [PUBLIC_IP])
+    link = "https://news.google.com/rss/articles/" + "A" * 30
+    target = "https://publisher.example/story"
+    shell = (
+        b'<html><body><div data-n-a-sg="abcDEF123456" '
+        b'data-n-a-ts="1735689600"></div></body></html>'
+    )
+    article_html = (
+        b"<html><body><article><p>Sunrisers Hyderabad have confirmed the signing "
+        b"of Harry Brook on a two-year deal.</p></article></body></html>"
+    )
+    fetched = []
+
+    def fake_fetch(url, **kwargs):
+        fetched.append(url)
+        if ar._is_google_news_host(url):
+            return shell, url, False
+        if url == target:
+            return article_html, url, False
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    batch_body = json.dumps([
+        ["wrb.fr", "Fbv4je", json.dumps(["garturlres", target]), None, None, None, "generic"]
+    ]).encode()
+    monkeypatch.setattr(ar, "_fetch_html_safely", fake_fetch)
+    monkeypatch.setattr(ar, "_post_google_news_batch", lambda payload: batch_body)
+    data, final_url, truncated = ar._fetch_story_page(link)
+    assert data == article_html
+    assert final_url == target
+    assert truncated is False
+    assert fetched == [link, target]
+
+
+def test_fetch_story_page_rejects_unresolved_google_shell(monkeypatch):
+    link = "https://news.google.com/rss/articles/" + "A" * 30
+    monkeypatch.setattr(
+        ar, "_fetch_html_safely",
+        lambda url, **kwargs: (b"<html><body>no signature</body></html>", url, False),
+    )
+    with pytest.raises(ar.ArticleFetchError, match="google_news_unresolved"):
+        ar._fetch_story_page(link)
 
 
 def test_validate_public_url_blocks_private_unsafe_and_nonstandard_urls(monkeypatch):
@@ -301,6 +522,21 @@ def test_read_article_falls_back_to_rss_on_paywall_and_fetch_failure(monkeypatch
     assert result["note"] == "paywall"
     assert result["text"] == STORY["summary"]
 
+    long_teaser_html = (
+        b"<html><head><title>Premium story</title></head><body><article>"
+        b"<p>" + b"Sunrisers Hyderabad have confirmed the signing of Harry Brook. " * 6 + b"</p>"
+        b"<p>Subscribe to continue reading this premium report from our cricket desk.</p>"
+        b"</article></body></html>"
+    )
+    monkeypatch.setattr(
+        ar, "_fetch_html_safely",
+        lambda link, **kw: (long_teaser_html, link, False),
+    )
+    result = ar.read_article_for_story(STORY)
+    assert result["extraction_status"] == "rss_fallback"
+    assert result["note"] == "paywall"
+    assert result["text"] == STORY["summary"]
+
     def _boom(link, **kw):
         raise ar.ArticleFetchError("http_403")
 
@@ -393,9 +629,158 @@ def test_clean_draft_text_normalises_label_and_source_tag():
     )
 
 
+def test_system_instruction_contains_curated_ct_patterns_and_grounding_rules():
+    prompt = ds.build_system_instruction()
+    assert "STYLE PATTERN LIBRARY" in prompt
+    assert "[breaking_transfer]" in prompt
+    assert "[press_quote]" in prompt
+    assert "[on_this_day]" in prompt
+    assert "{Team}" in prompt and "{HeadCoach}" in prompt
+    assert "GROUNDING RULES" in prompt
+    assert "verbatim" in prompt.lower()
+
+
 def test_clean_draft_text_keeps_existing_final_source_paragraph_stable():
     draft = "OFFICIAL: #SRH have confirmed the signing of Harry Brook.\n\n[via @ESPNcricinfo]"
     assert ds.clean_draft_text(draft) == draft
+
+
+def test_clean_draft_text_preserves_inline_terminal_source_tag():
+    draft = "OFFICIAL: #SRH have confirmed the signing of Harry Brook. [via @ESPNcricinfo]"
+    assert ds.clean_draft_text(draft) == draft
+
+
+def test_validation_accepts_inline_terminal_source_credit_and_number_word():
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["draft_text"] = (
+        "OFFICIAL: #SRH have confirmed the signing of Harry Brook on a 2-year deal. "
+        "[via @ESPNcricinfo]"
+    )
+    cleaned, errors, _ = ds.clean_and_validate_generation(raw, STORY, ARTICLE)
+    assert errors == []
+    assert cleaned["draft_text"] == raw["draft_text"]
+
+
+def test_validation_accepts_supported_quote_with_ellipsis():
+    article = dict(
+        ARTICLE,
+        text=ARTICLE["text"] + ' Brook said: "It is a special chance to join the Sunrisers project."',
+    )
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["angle_type"] = "quote"
+    raw["draft_text"] = (
+        'Harry Brook on joining #SRH: "It is a special chance ... join the Sunrisers project."'
+        "\n\n[via @ESPNcricinfo]"
+    )
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, article)
+    assert errors == []
+
+
+def test_validation_rejects_invented_ellipsis_fragment():
+    article = dict(
+        ARTICLE,
+        text=ARTICLE["text"] + ' Brook said: "It is a special chance to join the Sunrisers project."',
+    )
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["angle_type"] = "quote"
+    raw["draft_text"] = (
+        'Harry Brook on joining #SRH: "It is a special chance ... join the moon."'
+        "\n\n[via @ESPNcricinfo]"
+    )
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, article)
+    assert any("not verbatim" in e for e in errors), errors
+
+
+def test_validation_rejects_quote_fragments_inside_longer_words():
+    article = dict(
+        ARTICLE,
+        text=ARTICLE["text"] + " The club is preparing a renewal for the all-rounder.",
+    )
+    for quoted in ('"new"', "'new'"):
+        raw = copy.deepcopy(VALID_RESULT)
+        raw["angle_type"] = "quote"
+        raw["draft_text"] = (
+            f'Harry Brook on his future: {quoted}\n\n[via @ESPNcricinfo]'
+        )
+        _, errors, _ = ds.clean_and_validate_generation(raw, STORY, article)
+        assert any("not verbatim" in e for e in errors), (quoted, errors)
+
+
+def test_validation_rejects_invented_single_quoted_passage():
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["angle_type"] = "quote"
+    raw["draft_text"] = (
+        "Harry Brook on the move: 'An invented sentence.'\n\n[via @ESPNcricinfo]"
+    )
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, ARTICLE)
+    assert any("not verbatim" in e for e in errors), errors
+
+
+def test_validation_ignores_label_words_inside_verbatim_quotes():
+    article = dict(
+        ARTICLE,
+        text=ARTICLE["text"] + ' Brook said: "BREAKING: I am staying at SRH."',
+    )
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["angle_type"] = "quote"
+    raw["draft_text"] = (
+        'Harry Brook: "BREAKING: I am staying at SRH."\n\n[via @ESPNcricinfo]'
+    )
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, article)
+    assert not any(
+        "label" in e.lower() or "not appropriate" in e.lower() for e in errors
+    ), errors
+
+
+def test_validation_accepts_supported_source_credit_name_and_rejects_unknown():
+    raw_ok = copy.deepcopy(VALID_RESULT)
+    raw_ok["draft_text"] = VALID_DRAFT.replace("[via @ESPNcricinfo]", "[via ESPNcricinfo]")
+    raw_ok["source_handle"] = ""
+    _, ok_errors, _ = ds.clean_and_validate_generation(raw_ok, STORY, ARTICLE)
+    assert ok_errors == []
+
+    raw_bad = copy.deepcopy(VALID_RESULT)
+    raw_bad["draft_text"] = VALID_DRAFT.replace("[via @ESPNcricinfo]", "[via Cricbuzz]")
+    raw_bad["source_handle"] = ""
+    _, errors, _ = ds.clean_and_validate_generation(raw_bad, STORY, ARTICLE)
+    assert any("source credit name is not present" in e for e in errors), errors
+
+
+def test_validation_does_not_treat_lowercase_word_as_player_surname():
+    article = dict(ARTICLE, text=ARTICLE["text"] + " There is hope for more news soon.")
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["draft_text"] = VALID_DRAFT.replace("Harry Brook", "Shai Hope")
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, article)
+    assert any("Shai Hope" in e and "does not" in e for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "draft_text, expected",
+    [
+        (
+            VALID_DRAFT.replace("two-year", "five-year"),
+            "number(s) not in the supplied material",
+        ),
+        (
+            VALID_DRAFT.replace("Harry Brook", "Pat Cummins"),
+            "Pat Cummins",
+        ),
+        (
+            VALID_DRAFT.replace("deal.", "deal. Sunrisers Eastern Cape are also interested."),
+            "Sunrisers Eastern Cape",
+        ),
+        (
+            'OFFICIAL: #SRH have confirmed the signing of Harry Brook on a two-year deal.\n\n'
+            '"Invented quote here."\n\n[via @ESPNcricinfo]',
+            "not verbatim",
+        ),
+    ],
+)
+def test_validation_rejects_unsupported_grounding(draft_text, expected):
+    raw = copy.deepcopy(VALID_RESULT)
+    raw["draft_text"] = draft_text
+    _, errors, _ = ds.clean_and_validate_generation(raw, STORY, ARTICLE)
+    assert any(expected.lower() in e.lower() for e in errors), errors
 
 
 @pytest.mark.parametrize(
@@ -982,6 +1367,60 @@ def test_review_status_and_forget_old_post_drafts(isolated_db, monkeypatch):
     assert remaining.get(id_c) == "draft"  # drafts stay for review
 
 
+def test_discard_all_post_drafts_moves_only_ready_drafts(isolated_db, monkeypatch):
+    def make_draft(story_key):
+        row_id = isolated_db.enqueue_post_story(
+            dict(STORY, story_key=story_key, title=story_key), now=1000.0
+        )
+        isolated_db.claim_next_post_draft(now=1000.0)
+        return row_id
+
+    draft_id = make_draft("draft-a")
+    isolated_db.finish_post_draft(
+        draft_id, "draft", draft_text=VALID_DRAFT,
+        char_count=len(VALID_DRAFT), now=1000.0,
+    )
+    posted_id = make_draft("posted-b")
+    isolated_db.finish_post_draft(
+        posted_id, "draft", draft_text=VALID_DRAFT,
+        char_count=len(VALID_DRAFT), now=1000.0,
+    )
+    isolated_db.update_post_draft_status(posted_id, "posted", now=1001.0)
+    discarded_id = make_draft("discarded-c")
+    isolated_db.finish_post_draft(
+        discarded_id, "draft", draft_text=VALID_DRAFT,
+        char_count=len(VALID_DRAFT), now=1000.0,
+    )
+    isolated_db.update_post_draft_status(discarded_id, "discarded", now=1001.0)
+    skipped_id = make_draft("skipped-d")
+    isolated_db.finish_post_draft(skipped_id, "skipped", skip_reason="no_relevant_angle", now=1000.0)
+    rejected_id = make_draft("rejected-e")
+    isolated_db.finish_post_draft(rejected_id, "rejected", rejection_reason="bad", now=1000.0)
+    failed_id = make_draft("failed-f")
+    isolated_db.finish_post_draft(failed_id, "failed", error_message="boom", now=1000.0)
+    queued_id = isolated_db.enqueue_post_story(
+        dict(STORY, story_key="queued-g", title="queued-g"), now=1000.0
+    )
+
+    assert isolated_db.discard_all_post_drafts(now=2000.0) == 1
+    by_id = {row["id"]: row for row in isolated_db.get_post_drafts(limit=500)}
+    assert by_id[draft_id]["status"] == "discarded"
+    assert by_id[draft_id]["updated_ts"] == 2000.0
+    assert by_id[posted_id]["status"] == "posted"
+    assert by_id[discarded_id]["status"] == "discarded"
+    assert by_id[skipped_id]["status"] == "skipped"
+    assert by_id[rejected_id]["status"] == "rejected"
+    assert by_id[failed_id]["status"] == "failed"
+    assert by_id[queued_id]["status"] == "queued"
+    assert isolated_db.discard_all_post_drafts(now=2001.0) == 0
+
+    def broken_box():
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(isolated_db, "open_story_box", broken_box)
+    assert isolated_db.discard_all_post_drafts(now=2002.0) is None
+
+
 # ── Pipeline + shared cycle ──────────────────────────────────────────────────
 
 def _enable_gemini(monkeypatch):
@@ -1009,6 +1448,15 @@ def test_pipeline_end_to_end_stores_draft_without_storing_article_body(isolated_
     rows = isolated_db.get_post_drafts(statuses=["draft"])
     assert len(rows) == 1
     row = rows[0]
+    assert summary["drafts"] == [{
+        "id": row["id"],
+        "title": STORY["title"],
+        "source": STORY["source"],
+        "draft_text": VALID_DRAFT,
+        "angle_type": "official",
+    }]
+    assert summary["outcomes"][0]["draft_text"] == VALID_DRAFT
+    assert STORY["link"] not in json.dumps(summary["drafts"])
     assert row["draft_text"] == VALID_DRAFT
     assert row["char_count"] == len(VALID_DRAFT)
     assert row["angle_type"] == "official"
@@ -1039,6 +1487,7 @@ def test_pipeline_skips_no_relevant_angle(isolated_db, monkeypatch):
     )
     summary = dp.run_draft_pipeline(max_drafts=5)
     assert summary["processed"] == 1 and summary["skipped"] == 1 and summary["drafted"] == 0
+    assert summary["drafts"] == []
     rows = isolated_db.get_post_drafts(statuses=["skipped"])
     assert len(rows) == 1
     assert rows[0]["skip_reason"] == "no_relevant_angle"
@@ -1098,6 +1547,7 @@ def test_pipeline_rejected_draft_is_not_saved_as_draft(isolated_db, monkeypatch)
     )
     summary = dp.run_draft_pipeline(max_drafts=1)
     assert summary["rejected"] == 1 and summary["drafted"] == 0
+    assert summary["drafts"] == []
     row = isolated_db.get_post_drafts(statuses=["rejected"])[0]
     assert row["draft_text"] is None
     assert "URL" in row["rejection_reason"]
@@ -1115,6 +1565,7 @@ def test_pipeline_gemini_failure_marks_failed_for_bounded_retry(isolated_db, mon
     monkeypatch.setattr(dp, "generate_post_draft", _fail)
     summary = dp.run_draft_pipeline(max_drafts=1)
     assert summary["failed"] == 1 and summary["drafted"] == 0
+    assert summary["drafts"] == []
     row = isolated_db.get_post_drafts(statuses=["failed"])[0]
     assert row["attempts"] == 1
     assert "invalid JSON" in row["error_message"]
@@ -1230,10 +1681,6 @@ def test_collect_fresh_stories_builds_one_fresh_story_per_unique_story(monkeypat
     monkeypatch.setattr(rc, "save_story", lambda **k: 999)
     monkeypatch.setattr(rc, "leave_a_note", lambda *a, **k: None)
     monkeypatch.setattr(rc, "claim_phone_alert_once", lambda *a, **k: False)
-    monkeypatch.setattr(
-        "helpers.phone_alerts.tell_phones_about_new_stories",
-        lambda arts, stats=None: {"sent": 0, "mode": "per_article", "reason": "test"},
-    )
     res = rc.collect_fresh_stories()
     # Shared story (outlet tag folded) yields one fresh story; second story adds one.
     assert len(res.fresh_stories) == 2
@@ -1243,7 +1690,7 @@ def test_collect_fresh_stories_builds_one_fresh_story_per_unique_story(monkeypat
         {"player_name": "Ishan Kishan", "franchise": "Sunrisers Hyderabad"},
     ]
     assert shared["story_key"]
-    assert res.new_articles == []  # draft queue must not depend on Telegram alerts
+    assert res.new_articles == []  # draft queue must not depend on alert-memory claims
 
 
 def test_rss_result_keeps_fresh_stories_backwards_compatible():
@@ -1273,13 +1720,31 @@ def test_run_news_cycle_queues_fresh_stories_and_survives_draft_errors(monkeypat
     monkeypatch.setattr(check_news, "enqueue_post_story", lambda s: (queued.append(s), 7)[1])
     notes = []
     monkeypatch.setattr(check_news, "leave_a_note", lambda msg, kind: notes.append(msg))
-    draft_summary = {"configured": True, "processed": 2, "drafted": 2}
+    draft_summary = {
+        "configured": True,
+        "processed": 2,
+        "drafted": 2,
+        "drafts": [{"id": 1, "title": "One", "draft_text": "Draft one"}],
+    }
     monkeypatch.setattr(check_news, "run_draft_pipeline", lambda: draft_summary)
+    telegram_calls = []
+
+    def fake_tell(drafts, quiet=False, stats=None):
+        telegram_calls.append({"drafts": list(drafts), "quiet": quiet, "stats": stats})
+        return {"sent": len(drafts), "mode": "per_article", "reason": "ok"}
+
+    monkeypatch.setattr(check_news, "tell_phones_about_new_drafts", fake_tell)
 
     result = check_news.run_news_cycle()
     assert queued == fresh
     assert result.queued_drafts == 2
     assert result.ai_drafts is draft_summary
+    assert result.telegram == {"sent": 1, "mode": "per_article", "reason": "ok"}
+    assert telegram_calls == [{
+        "drafts": draft_summary["drafts"],
+        "quiet": False,
+        "stats": {"total_polled": 1, "failed": 0},
+    }]
     assert "2 new Sunrisers updates captured" in notes[0]
 
     def _boom():
@@ -1289,4 +1754,182 @@ def test_run_news_cycle_queues_fresh_stories_and_survives_draft_errors(monkeypat
     result = check_news.run_news_cycle()
     assert result.queued_drafts == 2
     assert result.ai_drafts["processed"] == 0
+    assert result.ai_drafts["drafts"] == []
+    assert result.telegram["sent"] == 0
+    assert telegram_calls[-1]["drafts"] == []
+    assert telegram_calls[-1]["quiet"] is False  # fresh stories found even though drafting failed
     assert notes[-1].startswith("✅ News check finished")
+
+
+def test_news_cycle_quiet_heartbeat_and_stats(monkeypatch):
+    from news_collectors.collect_news import _RssResult
+    from regular_checks import check_news
+
+    calls = []
+    monkeypatch.setattr(
+        check_news, "collect_fresh_stories",
+        lambda: _RssResult(0, ["Feed A", "Feed B"], 268, [], []),
+    )
+    monkeypatch.setattr(check_news, "enqueue_post_story", lambda s: 1)
+    monkeypatch.setattr(check_news, "leave_a_note", lambda *a, **k: None)
+    monkeypatch.setattr(
+        check_news, "run_draft_pipeline",
+        lambda: {"configured": True, "processed": 0, "drafted": 0, "drafts": []},
+    )
+    monkeypatch.setattr(
+        check_news, "tell_phones_about_new_drafts",
+        lambda drafts, quiet=False, stats=None: (
+            calls.append((drafts, quiet, stats)),
+            {"sent": 1, "mode": "per_article", "reason": "heartbeat"},
+        )[1],
+    )
+    result = check_news.run_news_cycle()
+    assert int(result) == 0
+    assert calls == [([], True, {"total_polled": 268, "failed": 2})]
+    assert result.telegram["reason"] == "heartbeat"
+
+
+def test_news_cycle_fresh_story_without_draft_is_not_quiet(monkeypatch):
+    from news_collectors.collect_news import _RssResult
+    from regular_checks import check_news
+
+    fresh = [{"story_key": "k1", "title": "One", "summary": "s", "link": "https://example.com/1"}]
+    calls = []
+    monkeypatch.setattr(
+        check_news, "collect_fresh_stories",
+        lambda: _RssResult(1, [], 268, [], fresh),
+    )
+    monkeypatch.setattr(check_news, "enqueue_post_story", lambda s: 1)
+    monkeypatch.setattr(check_news, "leave_a_note", lambda *a, **k: None)
+    monkeypatch.setattr(
+        check_news, "run_draft_pipeline",
+        lambda: {"configured": True, "processed": 1, "drafted": 0, "skipped": 1, "drafts": []},
+    )
+    monkeypatch.setattr(
+        check_news, "tell_phones_about_new_drafts",
+        lambda drafts, quiet=False, stats=None: (
+            calls.append((drafts, quiet)),
+            {"sent": 0, "mode": "per_article", "reason": "no_drafts"},
+        )[1],
+    )
+    result = check_news.run_news_cycle()
+    assert calls == [([], False)]
+    assert result.telegram["reason"] == "no_drafts"
+
+
+def test_news_cycle_sends_new_draft_text_to_telegram_once(isolated_db, monkeypatch):
+    from news_collectors.collect_news import _RssResult
+    from helpers import phone_alerts as tg
+    from regular_checks import check_news
+
+    _enable_gemini(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setenv("TELEGRAM_MODE", "per_article")
+    monkeypatch.setenv("TELEGRAM_HEARTBEAT", "false")
+    monkeypatch.setattr(
+        check_news, "collect_fresh_stories",
+        lambda: _RssResult(1, [], 268, [STORY], [STORY]),
+    )
+    monkeypatch.setattr(dp, "read_article_for_story", lambda story: dict(ARTICLE))
+    monkeypatch.setattr(
+        gw, "call_gemini_json",
+        lambda system, prompt, settings=None: copy.deepcopy(VALID_RESULT),
+    )
+    monkeypatch.setattr(check_news, "leave_a_note", lambda *a, **k: None)
+    posts = []
+
+    def fake_post(url, **kwargs):
+        posts.append({"url": url, "body": kwargs.get("json")})
+
+        class _Resp:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"ok": True}
+
+        return _Resp()
+
+    monkeypatch.setattr(tg.requests, "post", fake_post)
+
+    first = check_news.run_news_cycle()
+    assert first.ai_drafts["drafted"] == 1
+    assert first.telegram == {"sent": 1, "mode": "per_article", "reason": "ok"}
+    assert len(posts) == 1
+    assert posts[0]["url"] == "https://api.telegram.org/bottest-token/sendMessage"
+    body = posts[0]["body"]
+    assert body["parse_mode"] == "HTML"
+    assert body["link_preview_options"] == {"is_disabled": True}
+    assert VALID_DRAFT in body["text"]
+    assert STORY["link"] not in body["text"]
+    assert "reply_markup" not in body
+    assert isolated_db.count_post_drafts_by_status() == {"draft": 1}
+
+    second = check_news.run_news_cycle()
+    assert second.ai_drafts["processed"] == 0
+    assert second.telegram == {"sent": 0, "mode": "per_article", "reason": "no_drafts"}
+    assert len(posts) == 1
+
+
+def test_news_cycle_telegram_failure_is_best_effort(isolated_db, monkeypatch):
+    from news_collectors.collect_news import _RssResult
+    from helpers import phone_alerts as tg
+    from regular_checks import check_news
+
+    _enable_gemini(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setenv("TELEGRAM_MODE", "per_article")
+    monkeypatch.setenv("TELEGRAM_HEARTBEAT", "false")
+    monkeypatch.setattr(
+        check_news, "collect_fresh_stories",
+        lambda: _RssResult(1, [], 268, [STORY], [STORY]),
+    )
+    monkeypatch.setattr(dp, "read_article_for_story", lambda story: dict(ARTICLE))
+    monkeypatch.setattr(
+        gw, "call_gemini_json",
+        lambda system, prompt, settings=None: copy.deepcopy(VALID_RESULT),
+    )
+    notes = []
+    monkeypatch.setattr(check_news, "leave_a_note", lambda msg, kind: notes.append(msg))
+    warnings = []
+    monkeypatch.setattr(tg.problems_diary, "warning", lambda msg: warnings.append(msg))
+
+    def _boom(*a, **k):
+        raise TimeoutError("https://api.telegram.org/botSECRET/sendMessage timed out")
+
+    monkeypatch.setattr(tg.requests, "post", _boom)
+    result = check_news.run_news_cycle()
+    assert result.ai_drafts["drafted"] == 1
+    assert result.telegram == {"sent": 0, "mode": "per_article", "reason": "ok"}
+    assert isolated_db.count_post_drafts_by_status() == {"draft": 1}
+    assert notes and notes[0].startswith("✅ News check finished")
+    assert warnings and all("SECRET" not in w for w in warnings)
+
+
+def test_news_cycle_survives_telegram_hook_exception(monkeypatch):
+    from news_collectors.collect_news import _RssResult
+    from regular_checks import check_news
+
+    fresh = [{"story_key": "k1", "title": "One", "summary": "s", "link": "https://example.com/1"}]
+    monkeypatch.setattr(
+        check_news, "collect_fresh_stories",
+        lambda: _RssResult(1, [], 268, [], fresh),
+    )
+    monkeypatch.setattr(check_news, "enqueue_post_story", lambda s: 1)
+    monkeypatch.setattr(check_news, "leave_a_note", lambda *a, **k: None)
+    monkeypatch.setattr(
+        check_news, "run_draft_pipeline",
+        lambda: {"configured": True, "processed": 0, "drafted": 0, "drafts": []},
+    )
+
+    def _boom(*a, **k):
+        raise RuntimeError("telegram adapter exploded")
+
+    monkeypatch.setattr(check_news, "tell_phones_about_new_drafts", _boom)
+    result = check_news.run_news_cycle()
+    assert result.telegram == {"sent": 0, "mode": "", "reason": "error"}
+    assert result.ai_drafts["processed"] == 0

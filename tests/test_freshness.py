@@ -1,36 +1,27 @@
-"""Regression tests for stale-article delays (Oct 2026 incident).
+"""Regression tests for stale-article alert-memory and dedupe handling (Oct 2026 incident).
 
 Incident: a Cricbuzz evergreen page ("Heinrich Klaasen Auction Price & Team -
-SA20 2027") was delivered by Telegram as "Fresh" ~19h after its Google News
-timestamp (Oct 13 @ 10:52 PM IST -> Oct 14 @ 5:32 PM), and the same title had
-already been ingested on Oct 8 / Oct 13. Root causes guarded here:
+SA20 2027") was re-delivered ~19h after its Google News timestamp (Oct 13 @
+10:52 PM IST -> Oct 14 @ 5:32 PM), and the same title had already been ingested
+on Oct 8 / Oct 13. Root causes guarded here:
 
 1. Google News re-stamps evergreen pages in place (same CBM link, mutated
    pubDate), so the 24h age filter keeps passing them.
 2. The 24h news purge wipes the display row, so a re-stamped story re-inserts
-   AND re-alerts as if new.
-3. The Telegram header claims "Fresh" unconditionally, even for ~19h-old
-   catch-up deliveries and entries with no timestamp at all.
+   and must not look like a new alert candidate.
+3. Outlet-suffix mirrors and multi-player stories must dedupe per target.
+
+Telegram now delivers AI drafts instead of story links; fresh-story drafting
+still relies on these candidate and story-key guards, and post_drafts adds its
+own persistent uniqueness.
 """
 import time
 from contextlib import closing
 
 import pytest
 
-from helpers import phone_alerts as tg
-
 KLAASEN_TITLE = "Heinrich Klaasen Auction Price & Team - SA20 2027 - Cricbuzz"
 KLAASEN_LINK = "https://news.google.com/rss/articles/CBMiXklaasen-test?oc=5"
-
-ARTICLE = {
-    "title": "Abhishek Sharma smashes fifty",
-    "source": "Test Source",
-    "summary": "Fifty off 30 balls.",
-    "link": "https://example.com/story-1",
-    "published_at": "Oct 13, 2026 @ 10:00 AM IST",
-    "player_name": "Abhishek Sharma",
-    "franchise": "Sunrisers Hyderabad",
-}
 
 
 @pytest.fixture()
@@ -41,18 +32,6 @@ def isolated_db(monkeypatch, tmp_path):
     from saved_stories import story_storage as db_manager
     db_manager.set_up_story_box()
     return db
-
-
-@pytest.fixture()
-def tg_env(monkeypatch):
-    """Hermetic Telegram env: configured per-article by default."""
-    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
-    monkeypatch.setenv("TELEGRAM_MODE", "per_article")
-    monkeypatch.setenv("TELEGRAM_MAX_ALERTS_PER_CYCLE", "10")
-    monkeypatch.setattr(tg, "_fetch_og_image", lambda url, timeout=5: None)
-    return monkeypatch
 
 
 # ── Slice 1: title normalization ──────────────────────────────────────────
@@ -83,7 +62,7 @@ def test_alert_memory_is_per_target(isolated_db):
 
 def test_alert_memory_survives_news_purge(isolated_db):
     """The exact incident: news row purged after 24h, re-stamp re-inserts the
-    display row but must NOT win a second Telegram alert."""
+    display row but must NOT win a second alert slot."""
     from saved_stories import story_storage as dm
     norm = dm.make_title_simple_to_compare(KLAASEN_TITLE)
     assert dm.claim_phone_alert_once(norm, "Heinrich Klaasen", "Sunrisers Hyderabad") is True
@@ -118,20 +97,12 @@ def _wire_collector(monkeypatch, entry, age_hours=1.0, pub_ts=1000.0):
         rc, "read_story_date_as_indian_time",
         lambda e: ("Oct 13, 2026 @ 10:52 PM IST", age_hours, pub_ts),
     )
-    sent = []
-    monkeypatch.setattr(
-        "helpers.phone_alerts.tell_phones_about_new_stories",
-        lambda arts, stats=None: (
-            sent.append(list(arts)),
-            {"sent": len(arts), "mode": "per_article", "reason": "ok"},
-        )[1],
-    )
-    return rc, sent
+    return rc
 
 
 def test_restamped_story_does_not_realert_after_purge(isolated_db, monkeypatch):
     """End-to-end incident replay: ingest -> purge display row -> re-ingest the
-    same Google re-stamp. Display row returns, Telegram stays silent."""
+    same Google re-stamp. Display row returns, alert memory stays silent."""
     from saved_stories import story_storage as dm
     entry = {
         "title": KLAASEN_TITLE,
@@ -139,16 +110,15 @@ def test_restamped_story_does_not_realert_after_purge(isolated_db, monkeypatch):
         "link": KLAASEN_LINK,
         "published_parsed": time.gmtime(time.time() - 3600),
     }
-    rc, sent = _wire_collector(monkeypatch, entry)
+    rc = _wire_collector(monkeypatch, entry)
     res1 = rc.collect_fresh_stories()
-    assert len(sent) == 1 and len(sent[0]) == 1
+    assert len(res1.new_articles) == 1
     with closing(dm.open_story_box()) as conn:
         conn.execute("DELETE FROM news")  # simulate the 24h retention purge
         conn.commit()
     res2 = rc.collect_fresh_stories()
     assert int(res2) == 1  # display row re-stored for the dashboard
-    assert res2.new_articles == []  # ...but no second Telegram alert
-    assert sent[-1] == []
+    assert res2.new_articles == []  # ...but no second alert candidate
 
 
 def test_new_story_for_same_player_still_alerts(isolated_db, monkeypatch):
@@ -158,7 +128,7 @@ def test_new_story_for_same_player_still_alerts(isolated_db, monkeypatch):
         "link": KLAASEN_LINK,
         "published_parsed": time.gmtime(time.time() - 3600),
     }
-    rc, sent = _wire_collector(monkeypatch, entry)
+    rc = _wire_collector(monkeypatch, entry)
     rc.collect_fresh_stories()
     entry2 = dict(entry, title="Heinrich Klaasen smashes unbeaten ton",
                   link="https://news.google.com/rss/articles/CBMiXton-test?oc=5")
@@ -189,23 +159,16 @@ def test_alert_candidates_carry_age_and_sort_newest_first(isolated_db, monkeypat
             return ("Oct 13, 2026 @ 10:00 PM IST", 20.0, 1000.0)
         return ("Oct 14, 2026 @ 05:00 PM IST", 1.0, 2000.0)
     monkeypatch.setattr(rc, "read_story_date_as_indian_time", _ages)
-    sent = []
-    monkeypatch.setattr(
-        "helpers.phone_alerts.tell_phones_about_new_stories",
-        lambda arts, stats=None: (
-            sent.append(list(arts)),
-            {"sent": len(arts), "mode": "per_article", "reason": "ok"},
-        )[1],
-    )
-    rc.collect_fresh_stories()
-    assert [a["title"] for a in sent[0]] == ["New story for Klaasen", "Old story for Klaasen"]
-    assert sent[0][0]["age_hours"] == 1.0
-    assert sent[0][1]["age_hours"] == 20.0
+    res = rc.collect_fresh_stories()
+    candidates = res.new_articles
+    assert [a["title"] for a in candidates] == ["New story for Klaasen", "Old story for Klaasen"]
+    assert candidates[0]["age_hours"] == 1.0
+    assert candidates[1]["age_hours"] == 20.0
 
 
 def test_multi_target_story_claims_every_slot(isolated_db, monkeypatch):
-    """One story matching 2 players alerts once but claims both slots, so a
-    post-purge re-ingest stays silent for every target."""
+    """One story matching 2 players records one candidate but claims both slots,
+    so a post-purge re-ingest stays silent for every target."""
     from saved_stories import story_storage as dm
     from news_collectors import collect_news as rc
     entry = {
@@ -228,16 +191,8 @@ def test_multi_target_story_claims_every_slot(isolated_db, monkeypatch):
     )
     monkeypatch.setattr(
         rc, "read_story_date_as_indian_time", lambda e: ("Oct 14, 2026 @ 05:00 PM IST", 1.0, 2000.0))
-    sent = []
-    monkeypatch.setattr(
-        "helpers.phone_alerts.tell_phones_about_new_stories",
-        lambda arts, stats=None: (
-            sent.append(list(arts)),
-            {"sent": len(arts), "mode": "per_article", "reason": "ok"},
-        )[1],
-    )
     res1 = rc.collect_fresh_stories()
-    assert len(sent[0]) == 1  # single alert for the shared story
+    assert len(res1.new_articles) == 1  # single candidate for the shared story
     with closing(dm.open_story_box()) as conn:
         conn.execute("DELETE FROM news")  # simulate the 24h retention purge
         conn.commit()
@@ -271,7 +226,7 @@ def test_title_normalization_keeps_distinct_endings():
 
 def test_direct_plus_mirror_alerts_once(isolated_db, monkeypatch):
     """Incident replay: SA IOL News direct item, then the Google mirror of the
-    same story 21 min later with ' - IOL' appended. One Telegram alert total."""
+    same story 21 min later with ' - IOL' appended. One alert candidate total."""
     from saved_stories import story_storage as dm
     from news_collectors import collect_news as rc
     direct = {
@@ -297,99 +252,10 @@ def test_direct_plus_mirror_alerts_once(isolated_db, monkeypatch):
     )
     monkeypatch.setattr(
         rc, "read_story_date_as_indian_time", lambda e: ("Oct 13, 2026 @ 07:00 PM IST", 2.0, 1000.0))
-    sent = []
-    monkeypatch.setattr(
-        "helpers.phone_alerts.tell_phones_about_new_stories",
-        lambda arts, stats=None: (
-            sent.append(list(arts)),
-            {"sent": len(arts), "mode": "per_article", "reason": "ok"},
-        )[1],
-    )
-    rc.collect_fresh_stories()
-    assert len(sent[0]) == 1
+    res1 = rc.collect_fresh_stories()
+    assert len(res1.new_articles) == 1
     monkeypatch.setattr(rc, "_poll_one_source", lambda fi: (fi, [dict(mirror)], None))
     monkeypatch.setattr(
         rc, "read_story_date_as_indian_time", lambda e: ("Oct 13, 2026 @ 07:21 PM IST", 1.0, 2000.0))
     res = rc.collect_fresh_stories()
     assert res.new_articles == []
-    assert sent[-1] == []
-
-
-# ── Slice 6: stale backlog collapses into one catch-up digest ─────────────
-
-
-def _notify_setup(monkeypatch, tg_env):
-    calls = []
-
-    def _post(url, **kwargs):
-        body = kwargs.get("json")
-        calls.append({"url": url, "body": body})
-
-        class _Resp:
-            status_code = 200
-
-            @staticmethod
-            def json():
-                return {"ok": True}
-
-        return _Resp()
-
-    monkeypatch.setattr(tg.requests, "post", _post)
-    return calls
-
-
-def test_mixed_fresh_and_stale_sends_cards_plus_catchup_digest(tg_env, monkeypatch):
-    calls = _notify_setup(monkeypatch, tg_env)
-    fresh = {**ARTICLE, "age_hours": 1.0}
-    stale = {**ARTICLE, "title": "Day-old story", "age_hours": 20.0}
-    res = tg.tell_phones_about_new_stories([stale, fresh])
-    assert res["sent"] == 2
-    texts = [c["body"]["text"] for c in calls]
-    assert len(calls) == 2
-    assert "Day-old story" not in texts[0]  # stale must not get its own card
-    assert "📦" in texts[1] and "Day-old story" in texts[1]  # one catch-up digest
-    assert calls[0]["url"].endswith("/sendMessage")  # fresh card first
-
-
-def test_all_stale_cycle_sends_only_digest(tg_env, monkeypatch):
-    calls = _notify_setup(monkeypatch, tg_env)
-    stale = [
-        {**ARTICLE, "title": f"Old story {i}", "age_hours": 10.0 + i}
-        for i in range(3)
-    ]
-    res = tg.tell_phones_about_new_stories(stale)
-    assert res["sent"] == 1 and res["reason"] == "ok"
-    assert "Catch-up" in calls[0]["body"]["text"]
-
-
-def test_ageless_articles_still_go_per_article(tg_env, monkeypatch):
-    calls = _notify_setup(monkeypatch, tg_env)
-    res = tg.tell_phones_about_new_stories([ARTICLE])
-    assert res["sent"] == 1
-    assert "SRHXtra · Fresh" in calls[0]["body"]["text"]
-
-# ── Slice 4: honest Telegram headers ──────────────────────────────────────
-
-def test_nineteen_hour_old_article_is_labeled_catchup():
-    card = tg.write_story_card_for_phone({**ARTICLE, "age_hours": 18.6})
-    assert "Catch-up" in card and "19h old" in card
-    assert "SRHXtra · Fresh" not in card
-
-
-def test_fresh_article_keeps_fresh_label():
-    card = tg.write_story_card_for_phone({**ARTICLE, "age_hours": 1.0})
-    assert "SRHXtra · Fresh" in card
-
-
-def test_missing_timestamp_is_not_called_fresh():
-    card = tg.write_story_card_for_phone({**ARTICLE, "age_hours": None})
-    assert "SRHXtra · Fresh" not in card
-
-
-def test_legacy_articles_without_age_stay_fresh():
-    assert "SRHXtra · Fresh" in tg.write_story_card_for_phone(ARTICLE)
-
-
-def test_photo_caption_mirrors_header_honesty():
-    assert "Catch-up" in tg.format_photo_caption({**ARTICLE, "age_hours": 18.6})
-    assert "SRHXtra · Fresh" in tg.format_photo_caption({**ARTICLE, "age_hours": 1.0})

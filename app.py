@@ -29,7 +29,7 @@ from saved_stories.story_storage import (
     set_up_story_box, get_latest_stories, search_stories, throw_away_old_stories,
     read_saved_fact, save_a_fact,
     get_post_drafts, count_post_drafts_by_status, update_post_draft_status,
-    retry_post_draft,
+    retry_post_draft, discard_all_post_drafts,
 )
 from helpers.dates_and_times import show_indian_time, what_time_is_it_in_india_now, INDIAN_TIME
 from our_teams.website_look import (
@@ -234,10 +234,10 @@ else:
 try:
     from helpers.phone_alerts import are_phone_alerts_ready, what_are_our_phone_settings as _tg_cfg
     if are_phone_alerts_ready():
-        _alert_mode = "one message per story" if _tg_cfg()["mode"] == "per_article" else "daily digest"
-        st.sidebar.caption(f"🔔 Telegram alerts on · {_alert_mode}")
+        _alert_mode = "one message per draft" if _tg_cfg()["mode"] == "per_article" else "one digest per check"
+        st.sidebar.caption(f"🔔 Telegram draft alerts on · {_alert_mode}")
     else:
-        st.sidebar.caption("🔕 Telegram alerts off — add your Telegram details in .env to turn them on")
+        st.sidebar.caption("🔕 Telegram draft alerts off — add your Telegram details in .env to turn them on")
 except Exception:
     pass
 st.sidebar.markdown("---")
@@ -372,6 +372,12 @@ with tab_drafts:
         "Text only — “Open on X” opens X with the draft prefilled; review and press Post yourself. "
         "Nothing posts automatically and no X API is used.</p>"
     )
+    _draft_notice = st.session_state.pop("draft_notice", None)
+    if _draft_notice:
+        st.success(_draft_notice)
+    _draft_notice_error = st.session_state.pop("draft_notice_error", None)
+    if _draft_notice_error:
+        st.error(_draft_notice_error)
     try:
         from ai_writer.gemini_writer import what_are_our_ai_draft_settings
         _ai_cfg = what_are_our_ai_draft_settings()
@@ -400,6 +406,32 @@ with tab_drafts:
         "Posted & discarded": ["posted", "discarded"],
         "All": None,
     }[draft_filter]
+    _draft_ready_count = int(_draft_counts.get("draft", 0) or 0)
+    if _draft_ready_count:
+        with st.expander(f"Discard all drafts ({_draft_ready_count})", expanded=False):
+            st.caption(
+                "Moves every draft in Ready for review to Discarded. "
+                "Queued, posted, skipped, rejected and failed rows are left unchanged."
+            )
+            if st.button(
+                f"Discard all {_draft_ready_count} "
+                f"draft{'' if _draft_ready_count == 1 else 's'}",
+                key="draft_discard_all",
+                use_container_width=True,
+            ):
+                _discarded_count = discard_all_post_drafts()
+                if _discarded_count is None:
+                    st.session_state["draft_notice_error"] = (
+                        "Could not discard drafts. Check the logs and try again."
+                    )
+                else:
+                    st.session_state["draft_notice"] = (
+                        f"Discarded {_discarded_count} draft"
+                        f"{'' if _discarded_count == 1 else 's'}."
+                        if _discarded_count
+                        else "No drafts were waiting for review."
+                    )
+                st.rerun()
     draft_rows = get_post_drafts(limit=100, statuses=_draft_filter_statuses)
     if not draft_rows:
         st.html(

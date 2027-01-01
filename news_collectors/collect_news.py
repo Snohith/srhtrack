@@ -545,8 +545,8 @@ def collect_fresh_stories():
     matched_articles = 0
     stale_discarded  = 0
     new_articles     = []
-    fresh_stories    = []  # one per unique normalized story, regardless of Telegram claim
-    seen_stories     = set()  # (title, link): alerts go out once per unique story
+    fresh_stories    = []  # one per unique normalized story, regardless of alert-memory claim
+    seen_stories     = set()  # (title, link): alert candidates once per unique story
     fresh_story_keys = set()
     news_diary.info(
         f"Starting 24-Hour Ingestion Cycle across {len(NEWS_WEBSITES)} sources..."
@@ -614,18 +614,17 @@ def collect_fresh_stories():
                         })
                     # Alert memory (14d) outlives the 24h news purge: Google
                     # News re-stamps evergreen pages in place (same link,
-                    # mutated pubDate), so a re-stored row must not re-alert.
-                    # Every matched target claims its own slot even though the
-                    # Telegram alert below goes out only once per story.
-                    # Claim time is "now" (not the article pubDate): the window
-                    # measures time since the last alert.
+                    # mutated pubDate), so a re-stored row must not count as a
+                    # new candidate. Every matched target claims its own slot;
+                    # claim time is "now" (not the article pubDate): the window
+                    # measures time since first sighting.
                     claimed = claim_phone_alert_once(
                         make_title_simple_to_compare(title),
                         mt["player_name"],
                         mt["franchise"],
                     )
-                    # DB + in-app notifications stay per-target; Telegram alerts
-                    # go out once per unique story (one URL can match N players).
+                    # DB + in-app notifications stay per-target; new_articles
+                    # candidates are recorded once per unique story.
                     story_key = (title, link)
                     if story_key not in seen_stories:
                         seen_stories.add(story_key)
@@ -646,7 +645,7 @@ def collect_fresh_stories():
                             })
                         else:
                             news_diary.info(
-                                f"  ↳ skip re-alert (already sent within 14d) — {title[:60]}"
+                                f"  ↳ skip alert candidate (seen within 14d) — {title[:60]}"
                             )
                     leave_a_note(
                         message=(
@@ -662,22 +661,11 @@ def collect_fresh_stories():
         f"({matched_articles} matched, {stale_discarded} stale >24h discarded). "
         f"{len(failed_feeds)}/{len(NEWS_WEBSITES)} feeds failed."
     )
-    # Newest first: feeds arrive in source order, alerts must lead with the
-    # freshest story so a catch-up backlog never buries breaking news.
+    # Newest first: feeds arrive in source order, the draft queue should lead
+    # with the freshest story so a catch-up backlog never buries breaking news.
+    # Telegram delivery happens in the shared news cycle after drafts exist.
     new_articles.sort(key=lambda a: a.get("pub_timestamp") or 0, reverse=True)
     fresh_stories.sort(key=lambda a: a.get("pub_timestamp") or 0, reverse=True)
-    # Telegram alerts for every fresh article (plus a heartbeat DM on empty
-    # cycles) — best-effort, never fails ingest.
-    try:
-        from helpers.phone_alerts import tell_phones_about_new_stories
-        tg = tell_phones_about_new_stories(
-            new_articles,
-            {"total_polled": len(NEWS_WEBSITES), "failed": len(failed_feeds)},
-        )
-        if tg["sent"]:
-            news_diary.info(f"Telegram alerts dispatched: {tg['sent']} sent ({tg['mode']}, {tg['reason']}).")
-    except Exception as exc:
-        problems_diary.warning(f"Telegram hook failed: {type(exc).__name__}.")
     return _RssResult(
         total_inserted, failed_feeds, len(NEWS_WEBSITES), new_articles, fresh_stories
     )

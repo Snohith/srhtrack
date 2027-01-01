@@ -4,7 +4,7 @@ Long-polls the Bot API and executes owner commands from chat:
   /matches  live Crex fixtures with Sunrisers players (LIVE first), each with
             teams, IST date + start time, our players grouped by franchise
   /refresh  run a full feed sweep now, reply with the result summary
-            (fresh stories still arrive as individual DMs via the normal path)
+            (new AI drafts still arrive as Telegram DMs via the normal path)
   /status   sources tracked, rows stored, players, alert mode
   /start    greeting + command list (also satisfies Telegram's START requirement)
   /help     same as /start
@@ -100,7 +100,7 @@ def format_status(summary, interval_secs, mode):
         f"📰 {_html.escape(str(total))} stories stored (24h window)\n"
         f"👥 {_html.escape(str(players))} players tracked\n"
         f"⏱ sweep every {_html.escape(str(interval_secs // 60))} min\n"
-        f"🔔 alerts: {_html.escape(str(mode))}"
+        f"🔔 draft alerts: {_html.escape(str(mode))}"
     )
 
 
@@ -218,7 +218,7 @@ class CommandBot:
         if not self._lock.acquire(blocking=False):
             self.send("⏳ A sweep is already running — results will land here.")
             return "busy"
-        self.send(f"🔄 Sweeping {FEED_COUNT} feeds — fresh stories arrive as DMs, summary follows.")
+        self.send(f"🔄 Sweeping {FEED_COUNT} feeds — new draft DMs follow, summary when done.")
 
         def _work():
             try:

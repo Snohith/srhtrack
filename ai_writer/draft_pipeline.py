@@ -109,12 +109,13 @@ def _process_claimed_draft(row, settings):
     model = outcome.get("model") or settings.get("model")
 
     if status == "drafted":
+        draft_text = result.get("draft_text") or ""
         saved = finish_post_draft(
             draft_id,
             "draft",
             article=article_info,
             result=result,
-            draft_text=result.get("draft_text") or "",
+            draft_text=draft_text,
             char_count=outcome.get("char_count") or 0,
             model=model,
         )
@@ -124,7 +125,15 @@ def _process_claimed_draft(row, settings):
             f"AI draft ready ({result.get('angle_type')}, {outcome.get('char_count')} chars): "
             f"{story['title'][:70]}"
         )
-        return {"id": draft_id, "status": "draft", "story_key": story["story_key"]}
+        return {
+            "id": draft_id,
+            "status": "draft",
+            "story_key": story["story_key"],
+            "title": story["title"],
+            "source": story["source"],
+            "draft_text": draft_text,
+            "angle_type": result.get("angle_type") or "",
+        }
 
     if status == "skipped":
         finish_post_draft(
@@ -164,6 +173,7 @@ def run_draft_pipeline(max_drafts=None):
         "deferred": 0,
         "paused": False,
         "outcomes": [],
+        "drafts": [],
     }
     settings = what_are_our_ai_draft_settings()
     if not settings.get("enabled"):
@@ -200,6 +210,13 @@ def run_draft_pipeline(max_drafts=None):
         status = outcome.get("status")
         if status == "draft":
             summary["drafted"] += 1
+            summary["drafts"].append({
+                "id": outcome.get("id"),
+                "title": outcome.get("title") or "",
+                "source": outcome.get("source") or "",
+                "draft_text": outcome.get("draft_text") or "",
+                "angle_type": outcome.get("angle_type") or "",
+            })
             consecutive_deferred = 0
         elif status == "skipped":
             summary["skipped"] += 1

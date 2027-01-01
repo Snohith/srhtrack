@@ -1,7 +1,7 @@
 """Nightly 15-minute news check (runs on a helper computer; no browser needed).
 
 Flow: set_up_story_box() (make tables + copy player list + tidy old stories) ->
-do_one_news_check() (visit websites + text phones + queue/draft AI X posts) -> summary.
+do_one_news_check() (visit websites + queue/draft AI X posts + text ready drafts) -> summary.
 
 set_up_story_box() lives HERE and not in regular_checks/check_news.py: the checker is one-shot
 by design and a test forbids set_up_story_box() inside it. Fresh helper computers are
@@ -36,13 +36,19 @@ def main():
     new_articles = getattr(result, "new_articles", None)
     print(
         f"nightly_news_job: {inserted} fresh stories saved; "
-        f"{len(new_articles) if new_articles is not None else '?'} alert candidates."
+        f"{len(new_articles) if new_articles is not None else '?'} new story candidates."
     )
     ai_drafts = getattr(result, "ai_drafts", None)
     if isinstance(ai_drafts, dict):
         print(
             f"nightly_news_job: {ai_drafts.get('drafted', 0)} new AI drafts ready; "
             f"{getattr(result, 'queued_drafts', 0)} queued this cycle."
+        )
+    telegram = getattr(result, "telegram", None)
+    if isinstance(telegram, dict):
+        print(
+            f"nightly_news_job: Telegram draft DMs {telegram.get('sent', 0)} sent "
+            f"({telegram.get('mode') or 'n/a'}, {telegram.get('reason') or 'n/a'})."
         )
     try:
         from helpers.phone_alerts import are_phone_alerts_ready

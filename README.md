@@ -49,8 +49,9 @@ sunrisers-news-hub/             # friendly names, Python >= 3.9
 ├── data/squadofsunrisers.xlsx  # our player list: 87 rows, 4 teams
 ├── squadofsunrisers.xlsx       # backup copy at the top level
 ├── ai_writer/
-│   ├── article_reader.py       # safe full-article reader (public URLs only, RSS fallback)
-│   ├── draft_style.py          # SRHXtra voice prompt + deterministic draft checks
+│   ├── article_reader.py       # safe full-article reader (public URLs only, JSON-LD/metadata + RSS fallback)
+│   ├── draft_style.py          # SRHXtra voice prompt + deterministic draft/grounding checks
+│   ├── city_xtra_style.py      # curated City Xtra post-shape pattern library
 │   ├── gemini_writer.py        # Gemini REST call + JSON parsing/repair
 │   └── draft_pipeline.py       # bounded review-only draft queue worker
 ├── news_collectors/
@@ -112,12 +113,12 @@ Dependencies: `streamlit`, `feedparser`, `beautifulsoup4`, `requests`, `pandas`,
 | `SUNRISERS_DB_PATH` | `saved_stories/sunrisers_news.db` | Where to keep saved stories (old `SRH_DB_PATH` still works; tests use a throwaway file) |
 | `HOW_OFTEN_TO_CHECK_NEWS_SECS` | `900` | Seconds between news checks (old `AUTO_INGEST_INTERVAL_SECS` still works) |
 | `STREAMLIT_SERVER_PORT` | `8501` | Local server port (see `.env.example`, `.streamlit/config.toml`) |
-| `TELEGRAM_ENABLED` | `true` | Master switch for Telegram fresh-article alerts |
+| `TELEGRAM_ENABLED` | `true` | Master switch for Telegram draft alerts |
 | `TELEGRAM_BOT_TOKEN` | _(empty)_ | Bot token from `@BotFather` (empty = alerts off) |
 | `TELEGRAM_CHAT_ID` | _(empty)_ | Target chat/channel id (empty = alerts off) |
-| `TELEGRAM_MODE` | `per_article` | `per_article` (overflow → digest) or `digest` (one summary/cycle) |
-| `TELEGRAM_MAX_ALERTS_PER_CYCLE` | `10` | Cap for per-article mode, 1–50 |
-| `TELEGRAM_HEARTBEAT` | `true` | `true` = DM on empty cycles too (~96/day when quiet); `false` = silent unless fresh news |
+| `TELEGRAM_MODE` | `per_article` | `per_article` (one message per draft; overflow → digest) or `digest` (one combined message/cycle) |
+| `TELEGRAM_MAX_ALERTS_PER_CYCLE` | `10` | Cap for per-draft messages per cycle, 1–50 (overflow digest) |
+| `TELEGRAM_HEARTBEAT` | `true` | `true` = DM on cycles with no fresh stories and no drafts too (~96/day when quiet); `false` = silent unless there are new drafts |
 | `AI_DRAFTS_ENABLED` | `true` | Master switch for AI X-post drafts |
 | `GEMINI_API_KEY` | _(empty)_ | Google Gemini API key (empty = stories queue but no drafts are generated) |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model used for drafting (higher free-tier daily quota) |
@@ -125,13 +126,13 @@ Dependencies: `streamlit`, `feedparser`, `beautifulsoup4`, `requests`, `pandas`,
 
 Copy `.env.example` to `.env` to customize a deployment. Page auto-reload is fixed at 5 min (`app.py`, JS `setTimeout 300000`); news query cache TTL is 60s.
 
-### Telegram alerts (fresh article → phone)
+### Telegram alerts (new AI draft → phone)
 
-Every news check (auto-refresh, tapping `Check for fresh stories`, `regular_checks/check_news.py`) can text your phone about new stories via `helpers/phone_alerts.py` — no extra installs needed. Texting is best-effort: if Telegram is down or not set up, news saving carries on and the hiccup is written in `logs/problems.log` (your secret code is never written down).
+Every news check (auto-refresh, tapping `Check for new stories`, `regular_checks/check_news.py`) can text your phone each newly ready AI X draft via `helpers/phone_alerts.py` — no extra installs needed. Story/article links and link previews are never sent: the message carries the draft text (plus the source headline for context, all HTML-escaped) so you can review or copy it straight from chat. Each story is drafted once by `post_drafts`, so a draft is only texted once. In `per_article` mode each draft gets its own message, with overflow collapsed into one digest; `digest` sends one combined message per check. On cycles with no fresh stories and no drafts, `TELEGRAM_HEARTBEAT=true` sends a short "sweep clean" DM. Texting is best-effort: if Telegram is down or not set up, news saving, drafting and the app carry on and the hiccup is written in `logs/problems.log` (your secret code is never written down).
 
 1. Message `@BotFather` → `/newbot` → copy the token into `TELEGRAM_BOT_TOKEN`.
 2. Message `@userinfobot` → copy the id into `TELEGRAM_CHAT_ID` (channel: add the bot as admin, use the `-100…` id).
-3. `cp .env.example .env`, fill the two values, restart the app. Sidebar shows `🔔 Telegram alerts ON` when live.
+3. `cp .env.example .env`, fill the two values, restart the app. Sidebar shows `🔔 Telegram draft alerts on` when live.
 
 On Streamlit Community Cloud `.env` never deploys (gitignored) — put the same keys under the app's **Settings → Secrets** instead (TOML; quote the values):
 ```toml
@@ -142,31 +143,31 @@ TELEGRAM_MODE = "per_article"
 GEMINI_API_KEY = "paste-from-aistudio"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 ```
-The bot can only message you **after you tap START on it once** (Telegram rule — bots can't message first). No channel needed; alerts arrive as DMs from the bot itself.
+The bot can only message you **after you tap START on it once** (Telegram rule — bots can't message first). No channel needed; draft alerts arrive as DMs from the bot itself.
 
 ### AI X drafts (review only)
 
-Every fresh story is queued once by its normalized headline, even when it mentions several players. On the next news cycle `ai_writer/draft_pipeline.py` reads the linked article (public pages only; paywalls or blocked pages fall back to the RSS title and summary), asks Gemini for the strongest Sunrisers angle in City Xtra's house style (label-led opening, inline team hashtag, `[via @handle]` as the final paragraph, neutral news tone, sparse terminal emoji) with Sunrisers facts and SRHXtra identity, checks the result (evidence must be verbatim from the source, max 280 characters, 0–2 hashtags and emoji, no trailing hashtag stacks, no links/markdown/article-card CTAs, no Manchester City/football terms, verified handles only), and stores a text-only draft. Nothing is posted to X and no X credentials are used.
+Every fresh story is queued once by its normalized headline, even when it mentions several players. On the next news cycle `ai_writer/draft_pipeline.py` reads the linked article (public pages only, including JSON-LD/metadata extraction and modern Google News links; paywalls or blocked pages fall back to the RSS title and summary), asks Gemini for the strongest Sunrisers angle using the curated City Xtra pattern library in `ai_writer/city_xtra_style.py` (label-led opening, inline team hashtag, `[via @handle]` at the end of the post or as the final paragraph, neutral news tone, sparse terminal emoji) with Sunrisers facts and SRHXtra identity, checks the result (evidence and quotes must be verbatim from the source, numbers/names/teams must be supported by the material, max 280 characters, 0–2 hashtags and emoji, no trailing hashtag stacks, no links/markdown/article-card CTAs, no Manchester City/football terms, verified handles only), and stores a text-only draft. Nothing is posted to X and no X credentials are used.
 
 1. Get a Google Gemini API key from <https://aistudio.google.com/apikey> and add it as `GEMINI_API_KEY` in `.env` (on Streamlit Community Cloud put it in **Settings → Secrets**).
 2. Restart the app or worker. New stories queue automatically; up to `AI_MAX_DRAFTS_PER_CYCLE` are drafted per 15-minute cycle. Gemini 3.5 Flash-Lite runs with high thinking, a 10s connect / 90s read timeout, and a 16k output cap; transient 5xx/429/connection errors get one short retry in the request, and persistent transient failures (503/timeouts) stay queued for a later cycle with a 2-minute backoff without using up the story's 3 attempts. Other failures retry up to 3 times with a cooldown.
-3. Open the **Drafts** tab. **Open on X** loads the draft into X's composer in a new tab (nothing posts until you press Post on X); copy it or mark it posted manually or discard it. Skipped (`no_relevant_angle`), rejected and failed drafts keep their reason visible; failed drafts can be put back in the queue with **Retry on next check**.
+3. Open the **Drafts** tab. **Open on X** loads the draft into X's composer in a new tab (nothing posts until you press Post on X); copy it or mark it posted manually or discard it. Use **Discard all drafts** to move every ready draft to Discarded at once; discarded drafts stay restorable under **Posted & discarded**. Skipped (`no_relevant_angle`), rejected and failed drafts keep their reason visible; failed drafts can be put back in the queue with **Retry on next check**.
 
 ### Command bot (`/matches` live fixtures + `/refresh` on demand)
 
 `phone_bot.py` long-polls your bot — no server, no dashboard. From chat:
 
 - `/matches` — Crex fixtures with our players, LIVE first: team names, IST date + start time, our players grouped by franchise, venue + score link. Empty window? An honest "nothing live" card instead of silence.
-- `/refresh` — sweep all 268 feeds now (summary + DMs follow)
+- `/refresh` — sweep all 268 feeds now (new draft DMs + summary follow)
 - `/status` — rows stored, players tracked, alert mode
 
 Only your `TELEGRAM_CHAT_ID` can issue commands (strangers silently ignored); one sweep at a time; no buttons anywhere. Run with `python phone_bot.py` (or `make bot`) anywhere Python runs. Register the menu in BotFather once via `/setcommands`: `matches`, `refresh`, `status`, `start`, `help`.
 
 ### Nightly news check (texts you with zero tabs open)
 
-The website only checks news while someone has it open. `.github/workflows/headless-ingest.yml` removes that limit: every 15 min a helper computer runs `handy_tools/nightly_news_job.py` (make tables + `do_one_news_check()` + phone texts). The memory of what we already texted lives in the saved `sunrisers_news.db`, so stories never text twice; overlapping runs cancel each other to keep it safe.
+The website only checks news while someone has it open. `.github/workflows/headless-ingest.yml` removes that limit: every 15 min a helper computer runs `handy_tools/nightly_news_job.py` (make tables + `do_one_news_check()`, which queues drafts, drafts a bounded batch and texts ready drafts). The saved `sunrisers_news.db` remembers each story key and its draft, so a story is never drafted or texted twice; overlapping runs cancel each other to keep it safe.
 
-Setup: repo **Settings → Secrets and variables → Actions → New repository secret** — add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (values from your local `.env`). Add `GEMINI_API_KEY` as well if you want the headless job to generate AI drafts (otherwise stories queue silently). Then trigger one manual run (**Actions → Headless Ingest → Run workflow**) and watch for the DMs. Note: the very first run has no cache, so it delivers a bounded one-time catch-up (cap + digest).
+Setup: repo **Settings → Secrets and variables → Actions → New repository secret** — add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (values from your local `.env`). Add `GEMINI_API_KEY` as well if you want the headless job to generate AI drafts (otherwise stories queue silently and no draft DMs go out). Then trigger one manual run (**Actions → Headless Ingest → Run workflow**) and watch for the draft DMs. Note: the very first run has no cache, so it can draft up to `AI_MAX_DRAFTS_PER_CYCLE` stories (default 3) and send up to that many draft DMs, capped by `TELEGRAM_MAX_ALERTS_PER_CYCLE`.
 
 ### Keeping the app awake on Community Cloud
 
